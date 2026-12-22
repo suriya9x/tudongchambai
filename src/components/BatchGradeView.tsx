@@ -31,12 +31,20 @@ import {
   aiSheetToAnswersMap,
   evaluateStudentSheet,
   formatWrongMcqCorrectKeys,
+  mergeParsedAiSheets,
 } from '../lib/gradingEngine';
 import { makeSafeId } from '../lib/firebase';
 
-const MAX_MULTI_PAGE_BASE64_BYTES = 3_200_000;
+const MAX_MULTI_PAGE_BASE64_BYTES = 1_600_000;
 
-async function parseApiResponse(res: Response): Promise<{ ok: boolean; data?: ParsedAiSheet; error?: string }> {
+interface ApiResult {
+  ok: boolean;
+  data?: ParsedAiSheet;
+  error?: string;
+  retryableTimeout?: boolean;
+}
+
+async function parseErrorResponse(res: Response): Promise<ApiResult> {
   const rawText = await res.text();
   let parsed: Record<string, unknown> | null = null;
   try {
@@ -45,36 +53,139 @@ async function parseApiResponse(res: Response): Promise<{ ok: boolean; data?: Pa
     parsed = null;
   }
 
-  if (!res.ok) {
-    if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
-      return { ok: false, error: parsed.error };
+  if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+    const isTimeout = res.status === 504 || res.status === 502;
+    return { ok: false, error: parsed.error, retryableTimeout: isTimeout };
+  }
+  if (res.status === 413) {
+    return {
+      ok: false,
+      error: 'Tổng dung lượng ảnh quá lớn (413). Hãy giảm số trang hoặc chọn chế độ nén Siêu nhanh.',
+    };
+  }
+  if (res.status === 504 || res.status === 502) {
+    return {
+      ok: false,
+      error: 'Máy chủ xử lý quá thời gian chờ. Hãy giảm số trang gửi cùng lúc hoặc thử lại.',
+      retryableTimeout: true,
+    };
+  }
+  return {
+    ok: false,
+    error: `Máy chủ trả lỗi (${res.status}). Hãy thử lại với ảnh nhỏ hơn hoặc chế độ nén Siêu nhanh.`,
+  };
+}
+
+async function requestGradeSheet(
+  payload: Record<string, unknown>,
+  options?: { timeoutMs?: number; onProgress?: () => void }
+): Promise<ApiResult> {
+  const controller = new AbortController();
+  const timeoutMs = options?.timeoutMs ?? 30_000;
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch('/api/grade-sheet', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, stream: true }),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      return await parseErrorResponse(res);
     }
-    if (res.status === 413) {
+
+    const contentType = res.headers.get('content-type') || '';
+    if (contentType.includes('application/x-ndjson') && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let finalResult: ApiResult | null = null;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          let evt: Record<string, unknown>;
+          try {
+            evt = JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+          if (evt.type === 'progress') {
+            options?.onProgress?.();
+          } else if (evt.type === 'result' && evt.data) {
+            finalResult = { ok: true, data: evt.data as ParsedAiSheet };
+          } else if (evt.type === 'error') {
+            const st = Number(evt.status) || 500;
+            finalResult = {
+              ok: false,
+              error: typeof evt.error === 'string' ? evt.error : 'Không thể đọc ảnh bài làm lúc này.',
+              retryableTimeout: st === 504 || st === 502 || st === 503,
+            };
+          }
+        }
+      }
+
+      if (buffer.trim() && !finalResult) {
+        try {
+          const evt = JSON.parse(buffer.trim()) as Record<string, unknown>;
+          if (evt.type === 'result' && evt.data) {
+            finalResult = { ok: true, data: evt.data as ParsedAiSheet };
+          } else if (evt.type === 'error') {
+            finalResult = {
+              ok: false,
+              error: typeof evt.error === 'string' ? evt.error : 'Không thể đọc ảnh bài làm lúc này.',
+              retryableTimeout: true,
+            };
+          }
+        } catch {
+          // Ignore incomplete trailing line
+        }
+      }
+
+      if (finalResult) return finalResult;
       return {
         ok: false,
-        error: 'Tổng dung lượng ảnh quá lớn (413). Hãy giảm số trang hoặc chọn chế độ nén Siêu nhanh.',
+        error: 'Kết nối đọc ảnh bị ngắt trước khi hoàn tất.',
+        retryableTimeout: true,
       };
     }
-    if (res.status === 504 || res.status === 502) {
+
+    const rawText = await res.text();
+    try {
+      const parsed = JSON.parse(rawText) as ParsedAiSheet;
+      return { ok: true, data: parsed };
+    } catch {
+      return {
+        ok: false,
+        error: 'Phản hồi từ máy chủ không đúng định dạng dữ liệu. Vui lòng thử lại.',
+        retryableTimeout: true,
+      };
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
       return {
         ok: false,
         error: 'Máy chủ xử lý quá thời gian chờ. Hãy giảm số trang gửi cùng lúc hoặc thử lại.',
+        retryableTimeout: true,
       };
     }
     return {
       ok: false,
-      error: `Máy chủ trả lỗi (${res.status}). Hãy thử lại với ảnh nhỏ hơn hoặc chế độ nén Siêu nhanh.`,
+      error: err instanceof Error ? err.message : 'Lỗi kết nối mạng khi gửi ảnh.',
+      retryableTimeout: true,
     };
+  } finally {
+    window.clearTimeout(timer);
   }
-
-  if (!parsed) {
-    return {
-      ok: false,
-      error: 'Phản hồi từ máy chủ không đúng định dạng dữ liệu. Vui lòng thử lại.',
-    };
-  }
-
-  return { ok: true, data: parsed as unknown as ParsedAiSheet };
 }
 
 type GradeMode = 'batch' | 'single';
@@ -125,6 +236,7 @@ export function BatchGradeView({
   const [manualName, setManualName] = useState('');
   const [manualCode, setManualCode] = useState('');
   const [singleBusy, setSingleBusy] = useState(false);
+  const [singleProgressText, setSingleProgressText] = useState('');
   const [singleError, setSingleError] = useState('');
   const [singleResult, setSingleResult] = useState<{
     result: GradingResultData;
@@ -220,48 +332,93 @@ export function BatchGradeView({
     setSingleBusy(true);
     setSingleError('');
     setSingleResult(null);
+    setSingleProgressText(`Đang tối ưu ${readyPages.length} trang...`);
 
     const refCode = defaultExamCode || activeExam.examCodes[0];
     const refVersion = activeExam.versions[refCode] || Object.values(activeExam.versions)[0];
 
     try {
-      // Adaptive compression so multi-page payloads always fit safely within Vercel 4.5MB limit
+      // Adaptive compression so multi-page payloads upload & tokenize quickly on serverless hosts
       let preparedImages = readyPages.map((p) => ({
         base64: p.compressedBase64!,
         mimeType: p.mimeType || 'image/jpeg',
       }));
       let totalLen = preparedImages.reduce((sum, img) => sum + img.base64.length, 0);
-      if (totalLen > MAX_MULTI_PAGE_BASE64_BYTES) {
+      if (readyPages.length > 1 && totalLen > MAX_MULTI_PAGE_BASE64_BYTES) {
         preparedImages = await Promise.all(
-          preparedImages.map((img) => recompressBase64(img.base64, img.mimeType, 1080, 0.62))
+          preparedImages.map((img) => recompressBase64(img.base64, img.mimeType, 1080, 0.64))
         );
         totalLen = preparedImages.reduce((sum, img) => sum + img.base64.length, 0);
       }
-      if (totalLen > MAX_MULTI_PAGE_BASE64_BYTES) {
+      if (readyPages.length > 1 && totalLen > MAX_MULTI_PAGE_BASE64_BYTES) {
         preparedImages = await Promise.all(
-          preparedImages.map((img) => recompressBase64(img.base64, img.mimeType, 920, 0.54))
+          preparedImages.map((img) => recompressBase64(img.base64, img.mimeType, 920, 0.56))
         );
       }
 
-      const res = await fetch('/api/grade-sheet', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          images: preparedImages,
-          mcqCount: activeExam.mcqCount,
-          tfCount: activeExam.tfCount,
-          saCount: activeExam.saCount,
-          examCodes: activeExam.examCodes,
-          essayRubric: refVersion?.essayItems || [],
-        }),
-      });
+      const commonPayload = {
+        mcqCount: activeExam.mcqCount,
+        tfCount: activeExam.tfCount,
+        saCount: activeExam.saCount,
+        examCodes: activeExam.examCodes,
+        essayRubric: refVersion?.essayItems || [],
+      };
 
-      const parsedRes = await parseApiResponse(res);
-      if (!parsedRes.ok || !parsedRes.data) {
-        throw new Error(parsedRes.error || `Lỗi máy chủ (${res.status})`);
+      setSingleProgressText(
+        readyPages.length > 1
+          ? `Đang đọc gộp ${readyPages.length} trang...`
+          : 'Đang đọc bài làm...'
+      );
+
+      let aiData: ParsedAiSheet | undefined;
+      let usedPerPageFallback = false;
+
+      const combinedRes = await requestGradeSheet(
+        { ...commonPayload, images: preparedImages },
+        {
+          timeoutMs: readyPages.length > 1 ? 26_000 : 38_000,
+          onProgress: () =>
+            setSingleProgressText(
+              readyPages.length > 1
+                ? `Đang phân tích ${readyPages.length} trang...`
+                : 'Đang phân tích bài làm...'
+            ),
+        }
+      );
+
+      if (combinedRes.ok && combinedRes.data) {
+        aiData = combinedRes.data;
+      } else if (readyPages.length > 1 && combinedRes.retryableTimeout) {
+        // Automatic fallback: read 1 page per HTTP request to bypass strict serverless timeouts
+        usedPerPageFallback = true;
+        const pageResults: ParsedAiSheet[] = [];
+        for (let i = 0; i < preparedImages.length; i++) {
+          setSingleProgressText(
+            `Mạng/máy chủ chậm, đang tách đọc trang ${i + 1}/${preparedImages.length}...`
+          );
+          const pageRes = await requestGradeSheet(
+            {
+              ...commonPayload,
+              images: [preparedImages[i]],
+              pageIndex: i,
+              pageTotal: preparedImages.length,
+            },
+            {
+              timeoutMs: 38_000,
+            }
+          );
+          if (!pageRes.ok || !pageRes.data) {
+            throw new Error(
+              pageRes.error || `Không đọc được trang ${i + 1}/${preparedImages.length}.`
+            );
+          }
+          pageResults.push(pageRes.data);
+        }
+        aiData = mergeParsedAiSheets(pageResults, activeExam.examCodes);
+      } else {
+        throw new Error(combinedRes.error || 'Không thể chấm bài học sinh này.');
       }
 
-      const aiData = parsedRes.data;
       const detectedCode = (aiData.examCode || '').trim();
       const matchedVersion =
         activeExam.versions[detectedCode] ||
@@ -274,7 +431,11 @@ export function BatchGradeView({
 
       const studentAnswers = aiSheetToAnswersMap(aiData);
       const mergedNote = [
-        readyPages.length > 1 ? `Chấm gộp ${readyPages.length} trang` : '',
+        readyPages.length > 1
+          ? usedPerPageFallback
+            ? `Tách đọc & gộp ${readyPages.length} trang`
+            : `Chấm gộp ${readyPages.length} trang`
+          : '',
         aiData.confidenceNote || '',
       ]
         .filter(Boolean)
@@ -296,6 +457,7 @@ export function BatchGradeView({
         confidenceNote: mergedNote,
       });
 
+      setSingleProgressText('Đang lưu kết quả...');
       await onSaveResult(evaluated);
 
       const tokens = (aiData.usage?.inputTokens || 0) + (aiData.usage?.outputTokens || 0);
@@ -309,6 +471,7 @@ export function BatchGradeView({
       setSingleError(err instanceof Error ? err.message : 'Không thể chấm bài học sinh này.');
     } finally {
       setSingleBusy(false);
+      setSingleProgressText('');
     }
   }
 
@@ -352,10 +515,8 @@ export function BatchGradeView({
     const refVersion = activeExam.versions[refCode] || Object.values(activeExam.versions)[0];
 
     try {
-      const res = await fetch('/api/grade-sheet', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const parsedRes = await requestGradeSheet(
+        {
           imageBase64: item.compressedBase64,
           mimeType: item.mimeType || 'image/jpeg',
           mcqCount: activeExam.mcqCount,
@@ -363,12 +524,11 @@ export function BatchGradeView({
           saCount: activeExam.saCount,
           examCodes: activeExam.examCodes,
           essayRubric: refVersion?.essayItems || [],
-        }),
-      });
-
-      const parsedRes = await parseApiResponse(res);
+        },
+        { timeoutMs: 38_000 }
+      );
       if (!parsedRes.ok || !parsedRes.data) {
-        throw new Error(parsedRes.error || `Lỗi máy chủ (${res.status})`);
+        throw new Error(parsedRes.error || 'Lỗi máy chủ khi đọc phiếu.');
       }
 
       const aiData = parsedRes.data;
@@ -798,7 +958,7 @@ export function BatchGradeView({
                     {singleBusy ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Đang đọc gộp {readySingleCount} trang...</span>
+                        <span>{singleProgressText || `Đang đọc ${readySingleCount} trang...`}</span>
                       </>
                     ) : (
                       <>

@@ -278,3 +278,144 @@ export function formatWrongMcqCorrectKeys(result: Pick<GradingResultData, 'wrong
   if (items.length === 0) return '';
   return items.map((wd) => `${wd.q}: ${wd.correctAns}`).join(', ');
 }
+
+/**
+ * Merges multiple single-page ParsedAiSheet results belonging to the same student
+ * (used by automatic per-page fallback when a combined multi-page request times out).
+ */
+export function mergeParsedAiSheets(
+  sheets: ParsedAiSheet[],
+  validExamCodes: string[] = []
+): ParsedAiSheet {
+  const validSet = new Set(validExamCodes.map((c) => c.trim().toUpperCase()));
+
+  let studentName = '';
+  let studentCode = '';
+  let examCode = '';
+  const mcqMap = new Map<number, string>();
+  const tfMap = new Map<number, string>();
+  const saMap = new Map<number, string>();
+  const essayMap = new Map<
+    string,
+    { q: string; score: number; maxPoints: number; studentSummary: string; note: string }
+  >();
+  const uncertainSet = new Set<string>();
+  const notes: string[] = [];
+  let inputTokens = 0;
+  let outputTokens = 0;
+
+  for (const sheet of sheets) {
+    const name = (sheet.studentName || '').trim();
+    if (!studentName && name && name !== 'Chưa rõ tên') studentName = name;
+
+    const sCode = (sheet.studentCode || '').trim();
+    if (!studentCode && sCode) studentCode = sCode;
+
+    const eCode = (sheet.examCode || '').trim();
+    if (eCode) {
+      if (!examCode) {
+        examCode = eCode;
+      } else if (
+        validSet.size > 0 &&
+        !validSet.has(examCode.toUpperCase()) &&
+        validSet.has(eCode.toUpperCase())
+      ) {
+        examCode = eCode;
+      }
+    }
+
+    for (const item of sheet.mcq || []) {
+      const a = String(item.a || '').trim().toUpperCase();
+      if (!a) continue;
+      const prev = mcqMap.get(item.q) || '';
+      const prevIsValid = /^[A-D]$/.test(prev);
+      const nextIsValid = /^[A-D]$/.test(a);
+      if (!prev || (!prevIsValid && nextIsValid)) {
+        mcqMap.set(item.q, a);
+      }
+    }
+
+    for (const item of sheet.tf || []) {
+      const raw = String(item.a || '').trim();
+      if (!raw) continue;
+      const norm = normalizeTfString(raw);
+      const scoreInfo = (s: string) => (s.match(/[DS]/g) || []).length;
+      const prev = tfMap.get(item.q) || '';
+      if (!prev || scoreInfo(norm) > scoreInfo(prev)) {
+        tfMap.set(item.q, norm);
+      }
+    }
+
+    for (const item of sheet.sa || []) {
+      const a = String(item.a || '').trim();
+      if (!a) continue;
+      if (!saMap.get(item.q)) {
+        saMap.set(item.q, a);
+      }
+    }
+
+    for (const item of sheet.essay || []) {
+      const key = (item.q || '').trim().toUpperCase();
+      if (!key) continue;
+      const prev = essayMap.get(key);
+      const nextHasContent = Boolean((item.studentSummary || '').trim() || (item.score || 0) > 0);
+      const prevHasContent = Boolean(
+        prev && ((prev.studentSummary || '').trim() || (prev.score || 0) > 0)
+      );
+
+      if (!prev) {
+        essayMap.set(key, item);
+      } else if (!prevHasContent && nextHasContent) {
+        essayMap.set(key, item);
+      } else if (prevHasContent && nextHasContent) {
+        // Keep the higher score or more detailed summary when an essay spans pages
+        const nextScore = Number(item.score) || 0;
+        const prevScore = Number(prev.score) || 0;
+        if (
+          nextScore > prevScore ||
+          (nextScore === prevScore && (item.studentSummary || '').length > (prev.studentSummary || '').length)
+        ) {
+          essayMap.set(key, {
+            ...item,
+            studentSummary:
+              prev.studentSummary && item.studentSummary && prev.studentSummary !== item.studentSummary
+                ? `${prev.studentSummary} | ${item.studentSummary}`.slice(0, 220)
+                : item.studentSummary || prev.studentSummary,
+          });
+        }
+      }
+    }
+
+    for (const u of sheet.uncertain || []) {
+      if (u && u.trim()) uncertainSet.add(u.trim());
+    }
+
+    if (sheet.confidenceNote && sheet.confidenceNote.trim()) {
+      const n = sheet.confidenceNote.trim();
+      if (!notes.includes(n)) notes.push(n);
+    }
+
+    inputTokens += sheet.usage?.inputTokens || 0;
+    outputTokens += sheet.usage?.outputTokens || 0;
+  }
+
+  return {
+    studentName,
+    studentCode,
+    examCode,
+    mcq: Array.from(mcqMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([q, a]) => ({ q, a })),
+    tf: Array.from(tfMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([q, a]) => ({ q, a })),
+    sa: Array.from(saMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([q, a]) => ({ q, a })),
+    essay: Array.from(essayMap.values()),
+    uncertain: Array.from(uncertainSet),
+    confidenceNote: notes.join(' · '),
+    usage: { inputTokens, outputTokens },
+  };
+}
+

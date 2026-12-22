@@ -36,62 +36,70 @@ interface GradeSheetBody {
   saCount?: number;
   examCodes?: string[];
   essayRubric?: EssayRubricInput[];
+  pageIndex?: number;
+  pageTotal?: number;
+  stream?: boolean;
 }
 
 const ALLOWED_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
 const MAX_PAGES = 8;
 
-async function sleep(ms: number) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function buildCompactPrompt(body: GradeSheetBody, pageCount: number): { prompt: string; hasEssay: boolean } {
+function buildCompactPrompt(
+  body: GradeSheetBody,
+  pageCount: number
+): { prompt: string; hasEssay: boolean } {
   const mcqCount = Math.min(Math.max(Number(body.mcqCount) || 0, 0), 100);
   const tfCount = Math.min(Math.max(Number(body.tfCount) || 0, 0), 40);
   const saCount = Math.min(Math.max(Number(body.saCount) || 0, 0), 40);
   const codes = Array.isArray(body.examCodes) ? body.examCodes.slice(0, 12).map(String) : [];
   const essays = Array.isArray(body.essayRubric) ? body.essayRubric.slice(0, 20) : [];
   const hasEssay = essays.length > 0;
+  const isSingleOfMany =
+    pageCount === 1 &&
+    typeof body.pageIndex === 'number' &&
+    typeof body.pageTotal === 'number' &&
+    body.pageTotal > 1;
 
   const lines: string[] = [
     pageCount > 1
-      ? `Các ${pageCount} ảnh sau là các trang liên tiếp bài làm của CÙNG 1 HỌC SINH. Hãy đọc gộp toàn bộ các trang (không bỏ sót câu làm tiếp ở trang sau) và trả về JSON ngắn gọn đúng schema.`
-      : 'Đọc ảnh bài làm học sinh và trả về JSON ngắn gọn đúng schema.',
-    '1. Đọc họ tên (studentName), SBD/mã HS (studentCode), mã đề (examCode). Nếu mờ hoặc không thấy để "".',
+      ? `${pageCount} ảnh sau là các trang của CÙNG 1 HỌC SINH. Đọc gộp toàn bộ, trả JSON ngắn gọn đúng schema.`
+      : isSingleOfMany
+        ? `Đây là TRANG ${(body.pageIndex ?? 0) + 1}/${body.pageTotal} của 1 học sinh. Chỉ ghi những câu/phần CÓ XUẤT HIỆN trên trang này (phần không có trên trang để rỗng/bỏ qua).`
+        : 'Đọc ảnh bài làm học sinh, trả JSON ngắn gọn đúng schema.',
+    '1. Họ tên (studentName), SBD (studentCode), mã đề (examCode). Không thấy để "".',
   ];
 
   if (codes.length > 0) {
-    lines.push(`Mã đề hợp lệ tham khảo: ${codes.join(', ')}.`);
+    lines.push(`Mã đề hợp lệ: ${codes.join(', ')}.`);
   }
   if (mcqCount > 0) {
     lines.push(
-      `2. Trắc nghiệm nhiều lựa chọn (1..${mcqCount}): chỉ ghi đáp án HS tô/khoanh (A/B/C/D). Trống="" ; tô >=2 ô="?"; mờ ghi kèm vào uncertain.`
+      `2. TN (1..${mcqCount}): chỉ ghi A/B/C/D. Trống=""; tô>=2="?"; mờ thêm vào uncertain.`
     );
   }
   if (tfCount > 0) {
-    lines.push(
-      `3. Đúng/Sai 4 ý (1..${tfCount}): mỗi câu trả 4 ký tự liền (VD "DSDS", dùng D=Đúng, S=Sai, -=trống, ?=tô trùng).`
-    );
+    lines.push(`3. Đúng/Sai (1..${tfCount}): 4 ký tự liền (VD "DSDS", D/S/-/ ?).`);
   }
   if (saCount > 0) {
-    lines.push(
-      `4. Trả lời ngắn (1..${saCount}): ghi ngắn gọn giá trị số/chuỗi HS viết hoặc tô (dùng dấu chấm "." cho số thập phân).`
-    );
+    lines.push(`4. Trả lời ngắn (1..${saCount}): số/chuỗi ngắn gọn (dùng dấu chấm ".").`);
   }
 
   if (hasEssay) {
-    lines.push('5. Phần tự luận: tổng hợp lời giải qua tất cả các trang, đối chiếu với thang điểm sau, chấm công tâm, ghi chú ngắn <= 20 từ tiếng Việt:');
+    lines.push('5. Tự luận: đối chiếu thang điểm, chấm công tâm, ghi chú <= 15 từ:');
     for (const item of essays) {
-      const rubricTxt = item.rubric ? ` | Thang: ${item.rubric}` : '';
+      const rubricTxt = item.rubric ? ` | Thang:${item.rubric.slice(0, 120)}` : '';
       lines.push(
-        `- ${item.q} (tối đa ${item.maxPoints}đ): YC="${String(item.prompt || '').slice(0, 180)}" | Đáp án mẫu="${String(item.modelAnswer || '').slice(0, 260)}"${rubricTxt}`
+        `- ${item.q} (${item.maxPoints}đ): YC="${String(item.prompt || '').slice(0, 120)}" | ĐA="${String(item.modelAnswer || '').slice(0, 180)}"${rubricTxt}`
       );
     }
+    if (isSingleOfMany) {
+      lines.push('Nếu trang này không có lời giải câu tự luận nào thì bỏ qua câu đó.');
+    }
   } else {
-    lines.push('Không có phần tự luận: trả mảng essay rỗng [].');
+    lines.push('Không có tự luận: essay=[].');
   }
 
-  lines.push('Không giải thích dài dòng. Ghi mã câu bị mờ/khó đọc vào mảng uncertain (VD ["M4","TL1"]).');
+  lines.push('Ghi mã câu mờ vào uncertain (VD ["M4","TL1"]). Ngắn gọn tối đa.');
 
   return { prompt: lines.join('\n'), hasEssay };
 }
@@ -156,7 +164,17 @@ function getResponseSchema() {
       },
       confidenceNote: { type: 'string' },
     },
-    required: ['studentName', 'studentCode', 'examCode', 'mcq', 'tf', 'sa', 'essay', 'uncertain', 'confidenceNote'],
+    required: [
+      'studentName',
+      'studentCode',
+      'examCode',
+      'mcq',
+      'tf',
+      'sa',
+      'essay',
+      'uncertain',
+      'confidenceNote',
+    ],
   };
 }
 
@@ -179,19 +197,34 @@ function extractUsage(interaction: unknown): { inputTokens?: number; outputToken
   };
 }
 
+function cleanJsonText(rawText: string): string {
+  return rawText
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+}
+
 function mapGeminiError(error: unknown): { status: number; message: string } {
   const raw = error instanceof Error ? error.message : String(error);
   const statusMatch = (error as { status?: number })?.status;
   if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED') || statusMatch === 403) {
     return {
       status: 403,
-      message: 'Khóa Gemini API không hợp lệ hoặc thiếu quyền. Vui lòng kiểm tra trong mục Settings > Secrets.',
+      message:
+        'Khóa Gemini API không hợp lệ hoặc thiếu quyền. Vui lòng kiểm tra trong mục Settings > Secrets.',
     };
   }
   if (raw.includes('RESOURCE_EXHAUSTED') || statusMatch === 429) {
     return {
       status: 429,
-      message: 'Hệ thống đang đạt giới hạn tốc độ tạm thời. Vui lòng giảm số ảnh chạy song song hoặc thử lại sau ít giây.',
+      message:
+        'Hệ thống đang đạt giới hạn tốc độ tạm thời. Vui lòng giảm số ảnh chạy song song hoặc thử lại sau ít giây.',
+    };
+  }
+  if (raw.includes('DEADLINE_EXCEEDED') || raw.includes('timeout') || statusMatch === 504) {
+    return {
+      status: 504,
+      message: 'Thời gian đọc ảnh quá lâu. Hệ thống sẽ tự thử tách từng trang hoặc bạn hãy giảm kích thước ảnh.',
     };
   }
   return {
@@ -200,7 +233,9 @@ function mapGeminiError(error: unknown): { status: number; message: string } {
   };
 }
 
-function normalizeImages(body: GradeSheetBody | undefined): Array<{ data: string; mimeType: string }> {
+function normalizeImages(
+  body: GradeSheetBody | undefined
+): Array<{ data: string; mimeType: string }> {
   if (!body) return [];
   const rawList: GradeSheetImageInput[] =
     Array.isArray(body.images) && body.images.length > 0
@@ -252,11 +287,11 @@ async function startServer() {
       return;
     }
 
-    const { prompt, hasEssay } = buildCompactPrompt(body!, normalizedImages.length);
+    const { prompt } = buildCompactPrompt(body!, normalizedImages.length);
+    const wantsStream = Boolean(body?.stream);
 
     const inputBlocks: Array<
-      | { type: 'image'; mime_type: string; data: string }
-      | { type: 'text'; text: string }
+      { type: 'image'; mime_type: string; data: string } | { type: 'text'; text: string }
     > = [];
     normalizedImages.forEach((img, idx) => {
       if (normalizedImages.length > 1) {
@@ -270,56 +305,101 @@ async function startServer() {
     });
     inputBlocks.push({ type: 'text', text: prompt });
 
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const commonConfig = {
+      model: 'gemini-helium' as const,
+      system_instruction:
+        'Bộ đọc OMR/OCR phiếu thi học sinh Việt Nam. Chỉ xuất JSON chuẩn theo schema, cực kỳ ngắn gọn.',
+      input: inputBlocks,
+      generation_config: {
+        // Minimal thinking minimizes latency & prevents gateway 504 timeouts on multi-page scans
+        thinking_level: 'minimal' as const,
+      },
+      response_format: {
+        type: 'text' as const,
+        mime_type: 'application/json' as const,
+        schema: getResponseSchema(),
+      },
+      store: false,
+    };
+
+    if (wantsStream) {
+      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('X-Accel-Buffering', 'no');
+      if (typeof res.flushHeaders === 'function') {
+        res.flushHeaders();
+      }
+      const sendLine = (obj: Record<string, unknown>) => {
+        if (!res.writableEnded) {
+          res.write(`${JSON.stringify(obj)}\n`);
+        }
+      };
+
+      sendLine({ type: 'start', pages: normalizedImages.length });
+      const heartbeat = setInterval(() => {
+        sendLine({ type: 'ping' });
+      }, 2000);
+
       try {
-        const interaction = await ai.interactions.create({
-          model: 'gemini-helium',
-          system_instruction:
-            'Bạn là bộ đọc OMR/OCR phiếu trả lời thi học sinh Việt Nam. Chỉ xuất JSON chuẩn theo schema, ngắn gọn tối đa để tiết kiệm token.',
-          input: inputBlocks,
-          generation_config: {
-            thinking_level: hasEssay ? 'low' : 'minimal',
-          },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: getResponseSchema(),
-          },
-          store: false,
+        const stream = await ai.interactions.create({
+          ...commonConfig,
+          stream: true,
         });
 
-        const rawText = interaction.output_text?.trim();
-        if (!rawText) {
+        let accumulated = '';
+        let usage: { inputTokens?: number; outputTokens?: number } = {};
+        let lastTick = 0;
+
+        for await (const event of stream) {
+          if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+            accumulated += event.delta.text;
+            const now = Date.now();
+            if (now - lastTick > 700) {
+              lastTick = now;
+              sendLine({ type: 'progress', chars: accumulated.length });
+            }
+          } else if (event.event_type === 'interaction.completed') {
+            usage = extractUsage(event.interaction);
+          }
+        }
+
+        clearInterval(heartbeat);
+        const cleaned = cleanJsonText(accumulated);
+        if (!cleaned) {
           throw new Error('EMPTY_MODEL_OUTPUT');
         }
-        const cleaned = rawText
-          .replace(/^```(?:json)?\s*/i, '')
-          .replace(/\s*```$/, '')
-          .trim();
         const parsed = JSON.parse(cleaned);
-        const usage = extractUsage(interaction);
-
-        res.json({
-          ...parsed,
-          usage,
-        });
+        sendLine({ type: 'result', data: { ...parsed, usage } });
+        res.end();
         return;
       } catch (err) {
-        lastError = err;
-        const msg = err instanceof Error ? err.message : String(err);
-        const status = (err as { status?: number })?.status;
-        if (attempt === 0 && (status === 429 || status === 503 || msg.includes('503') || msg.includes('RESOURCE_EXHAUSTED'))) {
-          await sleep(1200);
-          continue;
-        }
-        break;
+        clearInterval(heartbeat);
+        console.error('[grade-sheet stream] Error:', err);
+        const mapped = mapGeminiError(err);
+        sendLine({ type: 'error', status: mapped.status, error: mapped.message });
+        res.end();
+        return;
       }
     }
 
-    console.error('[grade-sheet] Error:', lastError);
-    const mapped = mapGeminiError(lastError);
-    res.status(mapped.status).json({ error: mapped.message });
+    try {
+      const interaction = await ai.interactions.create(commonConfig);
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        throw new Error('EMPTY_MODEL_OUTPUT');
+      }
+      const parsed = JSON.parse(cleanJsonText(rawText));
+      const usage = extractUsage(interaction);
+
+      res.json({
+        ...parsed,
+        usage,
+      });
+    } catch (err) {
+      console.error('[grade-sheet] Error:', err);
+      const mapped = mapGeminiError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
   if (isProduction) {
