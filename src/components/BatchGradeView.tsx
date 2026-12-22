@@ -383,9 +383,9 @@ export function BatchGradeView({
         sliceFiles.map(async (file, idx) => {
           const itemId = sliceIds[idx];
           try {
-            // Keep color channels intact for local OCR blue-ink isolation
+            // Keep high-res color channels intact locally for crisp blue-ink isolation (never sent over network)
             const effectivePreset: CompressionPreset =
-              engine === 'local_ocr' && preset === 'fast' ? 'balanced' : preset;
+              engine === 'local_ocr' ? 'high' : preset;
             const comp = await compressExamImage(file, effectivePreset);
             setter((prev) =>
               prev.map((q) =>
