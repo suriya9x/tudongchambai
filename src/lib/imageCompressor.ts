@@ -15,25 +15,25 @@ const PRESET_CONFIG: Record<
   { maxDim: number; quality: number; grayscale: boolean; label: string; desc: string }
 > = {
   fast: {
-    maxDim: 960,
-    quality: 0.64,
+    maxDim: 1080,
+    quality: 0.72,
     grayscale: true,
-    label: 'Siêu nhanh',
-    desc: '960px · Đen trắng tương phản · ~40-80 KB · Tối ưu tốc độ & ít token nhất',
+    label: 'Nhanh',
+    desc: '1080px · Đen trắng dịu · ~70-120 KB · Tốt cho phiếu tô bút chì đậm',
   },
   balanced: {
-    maxDim: 1200,
-    quality: 0.72,
-    grayscale: false,
-    label: 'Cân bằng',
-    desc: '1200px · Rõ nét · ~75-140 KB · Khi ảnh phiếu mờ hoặc nét bút nhạt',
-  },
-  high: {
-    maxDim: 1480,
+    maxDim: 1280,
     quality: 0.8,
     grayscale: false,
+    label: 'Cân bằng (Khuyên dùng)',
+    desc: '1280px · Giữ màu mực · ~110-200 KB · Đọc chính xác nhất bút bi/chì/khoanh tròn',
+  },
+  high: {
+    maxDim: 1600,
+    quality: 0.85,
+    grayscale: false,
     label: 'Độ nét cao',
-    desc: '1480px · Nét cao · ~140-260 KB · Khi phiếu chụp xa hoặc chữ số nhỏ',
+    desc: '1600px · Rất nét · ~180-320 KB · Khi đề nhiều cột, chụp xa hoặc chữ nhỏ',
   },
 };
 
@@ -92,10 +92,10 @@ export async function compressExamImage(
   ctx.fillRect(0, 0, width, height);
 
   if (cfg.grayscale) {
-    // High-contrast grayscale makes pencil/pen bubbles pop cleanly
-    ctx.filter = 'grayscale(1) contrast(1.18) brightness(1.04)';
+    // Mild grayscale contrast without blowing out light pencil or ink marks
+    ctx.filter = 'grayscale(1) contrast(1.08)';
   } else {
-    ctx.filter = 'contrast(1.06) brightness(1.02)';
+    ctx.filter = 'contrast(1.04)';
   }
 
   ctx.drawImage(img, 0, 0, width, height);

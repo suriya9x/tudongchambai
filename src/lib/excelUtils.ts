@@ -40,7 +40,7 @@ export function downloadSampleAnswerKeyExcel() {
     ['1. Sheet TracNghiem', 'Cột Loai nhận: MCQ (4 lựa chọn A/B/C/D), TF (Đúng/Sai 4 ý dạng D,S,D,S), SA (Trả lời ngắn số/chữ).'],
     ['2. Sheet TuLuan', 'Nhập mã đề, mã câu (TL1, TL2...), yêu cầu ngắn gọn, đáp án mẫu, điểm tối đa và thang chấm chi tiết.'],
     ['3. Nhiều mã đề', 'Thêm các dòng với MaDe khác nhau (101, 102, 103, 104...).'],
-    ['4. Tối ưu tốc độ & token', 'AI chỉ đọc đáp án trắc nghiệm (MCQ/TF/SA) dạng chuỗi nén siêu ngắn; điểm được so sánh 0 token bằng code, tự luận do giáo viên tự nhập.'],
+    ['4. Tối ưu tốc độ & token', 'AI chỉ đọc đáp án trắc nghiệm (MCQ/TF/SA) bám theo đúng số câu để tránh lệch dòng; điểm được so sánh 0 token bằng code, tự luận do giáo viên tự nhập.'],
   ];
   const wsInfo = XLSX.utils.aoa_to_sheet(infoRows);
   wsInfo['!cols'] = [{ wch: 24 }, { wch: 80 }];

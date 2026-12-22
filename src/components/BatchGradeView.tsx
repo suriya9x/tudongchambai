@@ -35,7 +35,7 @@ import {
 } from '../lib/gradingEngine';
 import { makeSafeId } from '../lib/firebase';
 
-const MAX_MULTI_PAGE_BASE64_BYTES = 1_600_000;
+const MAX_MULTI_PAGE_BASE64_BYTES = 2_600_000;
 
 interface ApiResult {
   ok: boolean;
@@ -224,8 +224,8 @@ export function BatchGradeView({
   const cancelRef = useRef(false);
 
   const [mode, setMode] = useState<GradeMode>('batch');
-  const [preset, setPreset] = useState<CompressionPreset>('fast');
-  const [concurrency, setConcurrency] = useState(4);
+  const [preset, setPreset] = useState<CompressionPreset>('balanced');
+  const [concurrency, setConcurrency] = useState(3);
   const [defaultExamCode, setDefaultExamCode] = useState('');
   const [dragging, setDragging] = useState(false);
 
@@ -351,13 +351,13 @@ export function BatchGradeView({
       let totalLen = preparedImages.reduce((sum, img) => sum + img.base64.length, 0);
       if (readyPages.length > 1 && totalLen > MAX_MULTI_PAGE_BASE64_BYTES) {
         preparedImages = await Promise.all(
-          preparedImages.map((img) => recompressBase64(img.base64, img.mimeType, 1080, 0.64))
+          preparedImages.map((img) => recompressBase64(img.base64, img.mimeType, 1280, 0.74))
         );
         totalLen = preparedImages.reduce((sum, img) => sum + img.base64.length, 0);
       }
       if (readyPages.length > 1 && totalLen > MAX_MULTI_PAGE_BASE64_BYTES) {
         preparedImages = await Promise.all(
-          preparedImages.map((img) => recompressBase64(img.base64, img.mimeType, 920, 0.56))
+          preparedImages.map((img) => recompressBase64(img.base64, img.mimeType, 1120, 0.66))
         );
       }
 
@@ -947,8 +947,8 @@ export function BatchGradeView({
           </div>
           <p className="text-xs text-slate-500">
             {mode === 'single'
-              ? 'Gộp nhiều trang ảnh phần trắc nghiệm của 1 học sinh (không cần chụp trang tự luận để chấm nhanh hơn).'
-              : 'Mỗi ảnh là 1 phiếu trắc nghiệm học sinh. Ảnh tự động chuyển đen trắng 960px để đọc siêu nhanh & tốn ít token nhất.'}
+              ? 'Gộp nhiều trang ảnh phần trắc nghiệm của 1 học sinh. Khuyên dùng chế độ Cân bằng (giữ màu mực) để đọc đúng nét khoanh tròn & tô bút chì.'
+              : 'Mỗi ảnh là 1 phiếu trắc nghiệm học sinh. Khuyên dùng chế độ Cân bằng (giữ màu mực 1280px) để đảm bảo độ chính xác cao nhất.'}
           </p>
         </div>
 
@@ -1117,7 +1117,7 @@ export function BatchGradeView({
                 </div>
               </div>
 
-              <div className="pt-3 border-t border-slate-200 space-y-1.5 text-sm">
+              <div className="pt-3 border-t border-slate-200 space-y-2 text-sm">
                 <div>
                   <span className="font-medium text-slate-700">Các câu sai: </span>
                   <span className="text-rose-700 font-mono">
@@ -1132,6 +1132,28 @@ export function BatchGradeView({
                     <span className="text-teal-800 font-mono font-medium">
                       {formatWrongMcqCorrectKeys(singleResult.result)}
                     </span>
+                  </div>
+                )}
+                {singleResult.result.wrongDetails.filter((w) => w.kind !== 'ESSAY').length > 0 && (
+                  <div className="pt-1">
+                    <p className="text-xs font-medium text-slate-600 mb-1.5">
+                      Đối chiếu bài đọc được (HS → Đáp án đúng)
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {singleResult.result.wrongDetails
+                        .filter((w) => w.kind !== 'ESSAY')
+                        .map((wd) => (
+                          <span
+                            key={wd.q}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-mono bg-slate-100 border border-slate-200 rounded text-slate-800"
+                          >
+                            <span className="text-slate-500">{wd.q}:</span>
+                            <span className="text-rose-700 font-semibold">{wd.studentAns}</span>
+                            <span className="text-slate-400">→</span>
+                            <span className="text-teal-800 font-semibold">{wd.correctAns}</span>
+                          </span>
+                        ))}
+                    </div>
                   </div>
                 )}
               </div>

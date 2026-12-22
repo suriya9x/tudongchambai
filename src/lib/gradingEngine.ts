@@ -243,7 +243,15 @@ export function aiSheetToAnswersMap(parsed: ParsedAiSheet): StudentAnswersMap {
   const map: StudentAnswersMap = {};
   for (const m of parsed.mcq || []) {
     if (m && Number.isFinite(m.q)) {
-      map[`M${m.q}`] = String(m.a || '').trim().toUpperCase().slice(0, 4);
+      const raw = String(m.a || '').trim().toUpperCase();
+      if (!raw) {
+        map[`M${m.q}`] = '';
+      } else if (raw === '?') {
+        map[`M${m.q}`] = '?';
+      } else {
+        const match = raw.match(/\b([ABCD])\b/) || raw.match(/^([ABCD])/);
+        map[`M${m.q}`] = match ? match[1] : '';
+      }
     }
   }
   for (const t of parsed.tf || []) {
