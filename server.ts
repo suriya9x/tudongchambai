@@ -22,9 +22,15 @@ interface EssayRubricInput {
   rubric?: string;
 }
 
-interface GradeSheetBody {
-  imageBase64: string;
+interface GradeSheetImageInput {
+  base64: string;
   mimeType: string;
+}
+
+interface GradeSheetBody {
+  imageBase64?: string;
+  mimeType?: string;
+  images?: GradeSheetImageInput[];
   mcqCount?: number;
   tfCount?: number;
   saCount?: number;
@@ -33,12 +39,13 @@ interface GradeSheetBody {
 }
 
 const ALLOWED_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+const MAX_PAGES = 8;
 
 async function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function buildCompactPrompt(body: GradeSheetBody): { prompt: string; hasEssay: boolean } {
+function buildCompactPrompt(body: GradeSheetBody, pageCount: number): { prompt: string; hasEssay: boolean } {
   const mcqCount = Math.min(Math.max(Number(body.mcqCount) || 0, 0), 100);
   const tfCount = Math.min(Math.max(Number(body.tfCount) || 0, 0), 40);
   const saCount = Math.min(Math.max(Number(body.saCount) || 0, 0), 40);
@@ -47,7 +54,9 @@ function buildCompactPrompt(body: GradeSheetBody): { prompt: string; hasEssay: b
   const hasEssay = essays.length > 0;
 
   const lines: string[] = [
-    'Đọc ảnh bài làm học sinh và trả về JSON ngắn gọn đúng schema.',
+    pageCount > 1
+      ? `Các ${pageCount} ảnh sau là các trang liên tiếp bài làm của CÙNG 1 HỌC SINH. Hãy đọc gộp toàn bộ các trang (không bỏ sót câu làm tiếp ở trang sau) và trả về JSON ngắn gọn đúng schema.`
+      : 'Đọc ảnh bài làm học sinh và trả về JSON ngắn gọn đúng schema.',
     '1. Đọc họ tên (studentName), SBD/mã HS (studentCode), mã đề (examCode). Nếu mờ hoặc không thấy để "".',
   ];
 
@@ -71,7 +80,7 @@ function buildCompactPrompt(body: GradeSheetBody): { prompt: string; hasEssay: b
   }
 
   if (hasEssay) {
-    lines.push('5. Phần tự luận: đối chiếu bài viết tay với thang điểm sau, chấm công tâm, ghi chú ngắn <= 20 từ tiếng Việt:');
+    lines.push('5. Phần tự luận: tổng hợp lời giải qua tất cả các trang, đối chiếu với thang điểm sau, chấm công tâm, ghi chú ngắn <= 20 từ tiếng Việt:');
     for (const item of essays) {
       const rubricTxt = item.rubric ? ` | Thang: ${item.rubric}` : '';
       lines.push(
@@ -191,9 +200,32 @@ function mapGeminiError(error: unknown): { status: number; message: string } {
   };
 }
 
+function normalizeImages(body: GradeSheetBody | undefined): Array<{ data: string; mimeType: string }> {
+  if (!body) return [];
+  const rawList: GradeSheetImageInput[] =
+    Array.isArray(body.images) && body.images.length > 0
+      ? body.images.slice(0, MAX_PAGES)
+      : typeof body.imageBase64 === 'string' && body.imageBase64.trim()
+        ? [{ base64: body.imageBase64, mimeType: body.mimeType || 'image/jpeg' }]
+        : [];
+
+  return rawList
+    .filter((item) => item && typeof item.base64 === 'string' && item.base64.trim().length > 0)
+    .map((item) => {
+      const m =
+        typeof item.mimeType === 'string' && ALLOWED_MIME.has(item.mimeType.toLowerCase())
+          ? item.mimeType.toLowerCase()
+          : 'image/jpeg';
+      return {
+        mimeType: m === 'image/jpg' ? 'image/jpeg' : m,
+        data: item.base64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, ''),
+      };
+    });
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '8mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -201,18 +233,15 @@ async function startServer() {
 
   app.post('/api/grade-sheet', async (req, res) => {
     const body = req.body as GradeSheetBody | undefined;
-    if (!body || typeof body.imageBase64 !== 'string' || !body.imageBase64.trim()) {
+    const normalizedImages = normalizeImages(body);
+    if (normalizedImages.length === 0) {
       res.status(400).json({ error: 'Thiếu dữ liệu hình ảnh bài làm.' });
       return;
     }
 
-    const mimeType = typeof body.mimeType === 'string' && ALLOWED_MIME.has(body.mimeType.toLowerCase())
-      ? body.mimeType.toLowerCase()
-      : 'image/jpeg';
-
-    const cleanBase64 = body.imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
-    if (cleanBase64.length > 6_500_000) {
-      res.status(413).json({ error: 'Ảnh vượt quá dung lượng cho phép sau khi nén.' });
+    const totalBase64Len = normalizedImages.reduce((sum, img) => sum + img.data.length, 0);
+    if (totalBase64Len > 14_000_000) {
+      res.status(413).json({ error: 'Tổng dung lượng các trang ảnh vượt quá giới hạn cho phép.' });
       return;
     }
 
@@ -223,7 +252,23 @@ async function startServer() {
       return;
     }
 
-    const { prompt, hasEssay } = buildCompactPrompt(body);
+    const { prompt, hasEssay } = buildCompactPrompt(body!, normalizedImages.length);
+
+    const inputBlocks: Array<
+      | { type: 'image'; mime_type: string; data: string }
+      | { type: 'text'; text: string }
+    > = [];
+    normalizedImages.forEach((img, idx) => {
+      if (normalizedImages.length > 1) {
+        inputBlocks.push({ type: 'text', text: `[Trang ${idx + 1}/${normalizedImages.length}]` });
+      }
+      inputBlocks.push({
+        type: 'image',
+        mime_type: img.mimeType,
+        data: img.data,
+      });
+    });
+    inputBlocks.push({ type: 'text', text: prompt });
 
     let lastError: unknown;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -232,17 +277,7 @@ async function startServer() {
           model: 'gemini-helium',
           system_instruction:
             'Bạn là bộ đọc OMR/OCR phiếu trả lời thi học sinh Việt Nam. Chỉ xuất JSON chuẩn theo schema, ngắn gọn tối đa để tiết kiệm token.',
-          input: [
-            {
-              type: 'image',
-              mime_type: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
-              data: cleanBase64,
-            },
-            {
-              type: 'text',
-              text: prompt,
-            },
-          ],
+          input: inputBlocks,
           generation_config: {
             thinking_level: hasEssay ? 'low' : 'minimal',
           },

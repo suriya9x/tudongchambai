@@ -267,31 +267,52 @@ export async function saveGradingResult(
 ): Promise<void> {
   const path = `classes/${result.classId}/results/${result.id}`;
   const docRef = doc(db, 'classes', result.classId, 'results', result.id);
+  const safePayload = {
+    ownerId: result.ownerId,
+    classId: result.classId,
+    examId: result.examId,
+    studentName: (result.studentName || 'Chưa rõ tên').slice(0, 120),
+    studentCode: (result.studentCode || '').slice(0, 40),
+    examCode: (result.examCode || '').slice(0, 24),
+    mcqScore: Number.isFinite(result.mcqScore) ? result.mcqScore : 0,
+    essayScore: Number.isFinite(result.essayScore) ? result.essayScore : 0,
+    totalScore: Number.isFinite(result.totalScore) ? result.totalScore : 0,
+    maxScore: Number.isFinite(result.maxScore) && result.maxScore >= 0.5 ? result.maxScore : 10,
+    correctCount: Math.max(0, Math.round(result.correctCount || 0)),
+    wrongCount: Math.max(0, Math.round(result.wrongCount || 0)),
+    wrongList: (result.wrongList || []).slice(0, 150),
+    wrongDetails: (result.wrongDetails || []).slice(0, 150),
+    studentAnswers: result.studentAnswers || {},
+    essayFeedback: (result.essayFeedback || []).slice(0, 20),
+    needsReview: Boolean(result.needsReview),
+    reviewNote: (result.reviewNote || '').slice(0, 400),
+  };
+
   try {
     if (isNew) {
       await setDoc(docRef, {
-        ...result,
+        ...safePayload,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
       await updateDoc(docRef, {
-        examId: result.examId,
-        studentName: result.studentName,
-        studentCode: result.studentCode,
-        examCode: result.examCode,
-        mcqScore: result.mcqScore,
-        essayScore: result.essayScore,
-        totalScore: result.totalScore,
-        maxScore: result.maxScore,
-        correctCount: result.correctCount,
-        wrongCount: result.wrongCount,
-        wrongList: result.wrongList,
-        wrongDetails: result.wrongDetails,
-        studentAnswers: result.studentAnswers,
-        essayFeedback: result.essayFeedback,
-        needsReview: result.needsReview,
-        reviewNote: result.reviewNote,
+        examId: safePayload.examId,
+        studentName: safePayload.studentName,
+        studentCode: safePayload.studentCode,
+        examCode: safePayload.examCode,
+        mcqScore: safePayload.mcqScore,
+        essayScore: safePayload.essayScore,
+        totalScore: safePayload.totalScore,
+        maxScore: safePayload.maxScore,
+        correctCount: safePayload.correctCount,
+        wrongCount: safePayload.wrongCount,
+        wrongList: safePayload.wrongList,
+        wrongDetails: safePayload.wrongDetails,
+        studentAnswers: safePayload.studentAnswers,
+        essayFeedback: safePayload.essayFeedback,
+        needsReview: safePayload.needsReview,
+        reviewNote: safePayload.reviewNote,
         updatedAt: serverTimestamp(),
       });
     }

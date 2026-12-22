@@ -9,6 +9,9 @@ import {
   AlertTriangle,
   Loader2,
   XCircle,
+  ArrowLeft,
+  ArrowRight,
+  RotateCcw,
 } from 'lucide-react';
 import {
   BatchQueueItem,
@@ -22,6 +25,8 @@ import { compressExamImage, formatBytes, getPresetMeta } from '../lib/imageCompr
 import { aiSheetToAnswersMap, evaluateStudentSheet } from '../lib/gradingEngine';
 import { makeSafeId } from '../lib/firebase';
 
+type GradeMode = 'batch' | 'single';
+
 interface BatchGradeViewProps {
   ownerId: string;
   classes: ClassGroupData[];
@@ -34,6 +39,8 @@ interface BatchGradeViewProps {
   onGoToSetup: (target: 'overview' | 'keys') => void;
   onOpenResults: () => void;
 }
+
+const MAX_SINGLE_PAGES = 8;
 
 export function BatchGradeView({
   ownerId,
@@ -51,26 +58,52 @@ export function BatchGradeView({
   const galleryRef = useRef<HTMLInputElement>(null);
   const cancelRef = useRef(false);
 
+  const [mode, setMode] = useState<GradeMode>('batch');
   const [preset, setPreset] = useState<CompressionPreset>('balanced');
   const [concurrency, setConcurrency] = useState(3);
   const [defaultExamCode, setDefaultExamCode] = useState('');
+  const [dragging, setDragging] = useState(false);
+
+  // Batch queue (1 image = 1 student)
   const [queue, setQueue] = useState<BatchQueueItem[]>([]);
   const [isRunning, setIsRunning] = useState(false);
-  const [dragging, setDragging] = useState(false);
+
+  // Single student multi-page state (up to 8 pages = 1 student)
+  const [singlePages, setSinglePages] = useState<BatchQueueItem[]>([]);
+  const [manualName, setManualName] = useState('');
+  const [manualCode, setManualCode] = useState('');
+  const [singleBusy, setSingleBusy] = useState(false);
+  const [singleError, setSingleError] = useState('');
+  const [singleResult, setSingleResult] = useState<{
+    result: GradingResultData;
+    tokens: number;
+    durationMs: number;
+    pages: number;
+  } | null>(null);
 
   const activeClass = classes.find((c) => c.id === selectedClassId) || classes[0] || null;
   const activeExam = exams.find((e) => e.id === selectedExamId) || exams[0] || null;
 
-  const totalOrigBytes = queue.reduce((a, b) => a + b.originalSize, 0);
-  const totalCompBytes = queue.reduce((a, b) => a + b.compressedSize, 0);
+  const activeList = mode === 'single' ? singlePages : queue;
+  const totalOrigBytes = activeList.reduce((a, b) => a + b.originalSize, 0);
+  const totalCompBytes = activeList.reduce((a, b) => a + b.compressedSize, 0);
   const totalTokens = queue.reduce((a, b) => a + (b.tokensUsed || 0), 0);
   const doneCount = queue.filter((q) => q.status === 'done' || q.status === 'review').length;
   const errCount = queue.filter((q) => q.status === 'error').length;
   const queuedCount = queue.filter((q) => q.status === 'queued').length;
 
   async function enqueueFiles(fileList: FileList | File[]) {
-    const files = Array.from(fileList).filter((f) => f.type.startsWith('image/')).slice(0, 60);
+    const isSingle = mode === 'single';
+    const remainingSlots = isSingle ? Math.max(0, MAX_SINGLE_PAGES - singlePages.length) : 60;
+    const files = Array.from(fileList)
+      .filter((f) => f.type.startsWith('image/'))
+      .slice(0, remainingSlots);
     if (files.length === 0) return;
+
+    if (isSingle) {
+      setSingleError('');
+      setSingleResult(null);
+    }
 
     const placeholders: BatchQueueItem[] = files.map((file) => ({
       id: makeSafeId('img'),
@@ -81,9 +114,9 @@ export function BatchGradeView({
       status: 'compressing',
     }));
 
-    setQueue((prev) => [...prev, ...placeholders]);
+    const setter = isSingle ? setSinglePages : setQueue;
+    setter((prev) => [...prev, ...placeholders]);
 
-    // Compress in small parallel batches of 4 so mobile browsers stay silky smooth
     for (let i = 0; i < files.length; i += 4) {
       const sliceFiles = files.slice(i, i + 4);
       const sliceIds = placeholders.slice(i, i + 4).map((p) => p.id);
@@ -92,7 +125,7 @@ export function BatchGradeView({
           const itemId = sliceIds[idx];
           try {
             const comp = await compressExamImage(file, preset);
-            setQueue((prev) =>
+            setter((prev) =>
               prev.map((q) =>
                 q.id === itemId
                   ? {
@@ -106,7 +139,7 @@ export function BatchGradeView({
               )
             );
           } catch (err) {
-            setQueue((prev) =>
+            setter((prev) =>
               prev.map((q) =>
                 q.id === itemId
                   ? {
@@ -123,7 +156,124 @@ export function BatchGradeView({
     }
   }
 
-  async function gradeSingleItem(item: BatchQueueItem): Promise<void> {
+  async function gradeSingleStudentMultiPage() {
+    if (!activeClass || !activeExam || singleBusy) return;
+    const readyPages = singlePages.filter((p) => p.compressedBase64);
+    if (readyPages.length === 0) {
+      setSingleError('Vui lòng chụp hoặc chọn ít nhất 1 trang ảnh đã nén xong.');
+      return;
+    }
+
+    const t0 = performance.now();
+    setSingleBusy(true);
+    setSingleError('');
+    setSingleResult(null);
+
+    const refCode = defaultExamCode || activeExam.examCodes[0];
+    const refVersion = activeExam.versions[refCode] || Object.values(activeExam.versions)[0];
+
+    try {
+      const res = await fetch('/api/grade-sheet', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          images: readyPages.map((p) => ({
+            base64: p.compressedBase64,
+            mimeType: p.mimeType || 'image/jpeg',
+          })),
+          mcqCount: activeExam.mcqCount,
+          tfCount: activeExam.tfCount,
+          saCount: activeExam.saCount,
+          examCodes: activeExam.examCodes,
+          essayRubric: refVersion?.essayItems || [],
+        }),
+      });
+
+      const payload = await res.json();
+      if (!res.ok) {
+        throw new Error(payload?.error || `Lỗi máy chủ (${res.status})`);
+      }
+
+      const aiData = payload as ParsedAiSheet;
+      const detectedCode = (aiData.examCode || '').trim();
+      const matchedVersion =
+        activeExam.versions[detectedCode] ||
+        activeExam.versions[defaultExamCode] ||
+        refVersion;
+
+      if (!matchedVersion) {
+        throw new Error('Không tìm thấy mã đề tương ứng trong bộ đáp án.');
+      }
+
+      const studentAnswers = aiSheetToAnswersMap(aiData);
+      const mergedNote = [
+        readyPages.length > 1 ? `Chấm gộp ${readyPages.length} trang` : '',
+        aiData.confidenceNote || '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      const evaluated = evaluateStudentSheet({
+        id: makeSafeId('res'),
+        ownerId,
+        classId: activeClass.id,
+        examId: activeExam.id,
+        maxScore: activeExam.maxScore,
+        version: matchedVersion,
+        studentName: manualName.trim() || aiData.studentName || '',
+        studentCode: manualCode.trim() || aiData.studentCode || '',
+        examCode: matchedVersion.examCode,
+        studentAnswers,
+        essayFeedback: aiData.essay || [],
+        uncertain: aiData.uncertain || [],
+        confidenceNote: mergedNote,
+      });
+
+      await onSaveResult(evaluated);
+
+      const tokens = (aiData.usage?.inputTokens || 0) + (aiData.usage?.outputTokens || 0);
+      setSingleResult({
+        result: evaluated as GradingResultData,
+        tokens,
+        durationMs: Math.round(performance.now() - t0),
+        pages: readyPages.length,
+      });
+    } catch (err) {
+      setSingleError(err instanceof Error ? err.message : 'Không thể chấm bài học sinh này.');
+    } finally {
+      setSingleBusy(false);
+    }
+  }
+
+  function resetSingleStudent() {
+    singlePages.forEach((p) => URL.revokeObjectURL(p.previewUrl));
+    setSinglePages([]);
+    setManualName('');
+    setManualCode('');
+    setSingleError('');
+    setSingleResult(null);
+  }
+
+  function moveSinglePage(index: number, delta: -1 | 1) {
+    setSinglePages((prev) => {
+      const target = index + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(index, 1);
+      copy.splice(target, 0, moved);
+      return copy;
+    });
+  }
+
+  function removeSinglePage(id: string) {
+    setSinglePages((prev) => {
+      const target = prev.find((i) => i.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((i) => i.id !== id);
+    });
+  }
+
+  async function gradeBatchItem(item: BatchQueueItem): Promise<void> {
     if (!activeClass || !activeExam || !item.compressedBase64) return;
     const t0 = performance.now();
 
@@ -196,7 +346,7 @@ export function BatchGradeView({
                 result: evaluated as GradingResultData,
                 tokensUsed,
                 durationMs,
-                compressedBase64: undefined, // free memory on mobile!
+                compressedBase64: undefined,
               }
             : q
         )
@@ -234,7 +384,7 @@ export function BatchGradeView({
         if (idx >= pending.length) break;
         const item = pending[idx];
         if (!item.compressedBase64) continue;
-        await gradeSingleItem(item);
+        await gradeBatchItem(item);
       }
     });
 
@@ -302,14 +452,40 @@ export function BatchGradeView({
   const presetMeta = getPresetMeta(preset);
   const savedPct =
     totalOrigBytes > 0 ? Math.max(0, Math.round((1 - totalCompBytes / totalOrigBytes) * 100)) : 0;
+  const readySingleCount = singlePages.filter((p) => p.compressedBase64).length;
+  const compressingSingle = singlePages.some((p) => p.status === 'compressing');
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight text-slate-900">Chụp & Chấm hàng loạt</h1>
-        <p className="text-sm text-slate-600 mt-1">
-          Tối ưu cho chụp trực tiếp bằng điện thoại và tải lên cả lớp 50 bài một lần
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900">Chụp & Chấm bài</h1>
+          <p className="text-sm text-slate-600 mt-1">
+            Chọn chế độ chấm hàng loạt (1 ảnh/HS) hoặc gộp nhiều trang ảnh cho 1 học sinh
+          </p>
+        </div>
+
+        {/* Mode Switcher */}
+        <div className="flex items-center gap-1 p-1 bg-slate-200/80 rounded-lg shrink-0 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => setMode('batch')}
+            className={`px-3.5 py-2 text-xs sm:text-sm font-medium rounded-md whitespace-nowrap transition-colors min-h-[38px] cursor-pointer ${
+              mode === 'batch' ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Hàng loạt (1 ảnh/HS)
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode('single')}
+            className={`px-3.5 py-2 text-xs sm:text-sm font-medium rounded-md whitespace-nowrap transition-colors min-h-[38px] cursor-pointer ${
+              mode === 'single' ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            1 học sinh (nhiều trang)
+          </button>
+        </div>
       </div>
 
       {/* Controls Grid */}
@@ -363,18 +539,59 @@ export function BatchGradeView({
           </select>
         </label>
 
-        <label className="block space-y-1.5">
-          <span className="text-xs font-medium text-slate-700">Luồng xử lý song song ({concurrency})</span>
-          <input
-            type="range"
-            min={1}
-            max={5}
-            value={concurrency}
-            onChange={(e) => setConcurrency(Number(e.target.value))}
-            className="w-full accent-teal-700 mt-2.5"
-          />
-        </label>
+        {mode === 'batch' ? (
+          <label className="block space-y-1.5">
+            <span className="text-xs font-medium text-slate-700">
+              Luồng xử lý song song ({concurrency})
+            </span>
+            <input
+              type="range"
+              min={1}
+              max={5}
+              value={concurrency}
+              onChange={(e) => setConcurrency(Number(e.target.value))}
+              className="w-full accent-teal-700 mt-2.5"
+            />
+          </label>
+        ) : (
+          <div className="space-y-1.5">
+            <span className="text-xs font-medium text-slate-700 block">Số trang tối đa</span>
+            <p className="text-sm font-mono font-semibold text-slate-900 pt-2 tabular-nums">
+              {singlePages.length}/{MAX_SINGLE_PAGES} trang / học sinh
+            </p>
+          </div>
+        )}
       </div>
+
+      {/* Optional Student Info Override in Single Multi-Page Mode */}
+      {mode === 'single' && (
+        <div className="bg-white border border-slate-200 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-slate-700">
+              Họ và tên học sinh (tùy chọn — bỏ trống để AI tự đọc)
+            </span>
+            <input
+              type="text"
+              placeholder="VD: Nguyễn Văn An"
+              value={manualName}
+              onChange={(e) => setManualName(e.target.value)}
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg min-h-[42px]"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-slate-700">
+              SBD / Mã học sinh (tùy chọn)
+            </span>
+            <input
+              type="text"
+              placeholder="VD: 12014"
+              value={manualCode}
+              onChange={(e) => setManualCode(e.target.value)}
+              className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg min-h-[42px]"
+            />
+          </label>
+        </div>
+      )}
 
       {/* Compression Preset Selector */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -419,23 +636,37 @@ export function BatchGradeView({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <button
               type="button"
+              disabled={mode === 'single' && singlePages.length >= MAX_SINGLE_PAGES}
               onClick={() => cameraRef.current?.click()}
-              className="inline-flex items-center justify-center gap-2 px-5 py-3.5 text-sm font-semibold text-white bg-teal-700 rounded-xl hover:bg-teal-800 active:scale-[0.99] transition-transform min-h-[52px] cursor-pointer"
+              className="inline-flex items-center justify-center gap-2 px-5 py-3.5 text-sm font-semibold text-white bg-teal-700 rounded-xl hover:bg-teal-800 active:scale-[0.99] transition-transform disabled:opacity-50 min-h-[52px] cursor-pointer"
             >
               <Camera className="w-5 h-5" />
-              <span>Chụp bài làm (Camera)</span>
+              <span>
+                {mode === 'single'
+                  ? singlePages.length > 0
+                    ? `Chụp thêm trang ${singlePages.length + 1}`
+                    : 'Chụp trang 1 (Camera)'
+                  : 'Chụp bài làm (Camera)'}
+              </span>
             </button>
             <button
               type="button"
+              disabled={mode === 'single' && singlePages.length >= MAX_SINGLE_PAGES}
               onClick={() => galleryRef.current?.click()}
-              className="inline-flex items-center justify-center gap-2 px-5 py-3.5 text-sm font-semibold text-slate-800 bg-slate-100 border border-slate-300 rounded-xl hover:bg-slate-200/70 transition-colors min-h-[52px] cursor-pointer"
+              className="inline-flex items-center justify-center gap-2 px-5 py-3.5 text-sm font-semibold text-slate-800 bg-slate-100 border border-slate-300 rounded-xl hover:bg-slate-200/70 transition-colors disabled:opacity-50 min-h-[52px] cursor-pointer"
             >
               <Upload className="w-5 h-5" />
-              <span>Chọn nhiều ảnh (tối đa 50)</span>
+              <span>
+                {mode === 'single'
+                  ? `Chọn các trang (tối đa ${MAX_SINGLE_PAGES})`
+                  : 'Chọn nhiều ảnh (tối đa 50)'}
+              </span>
             </button>
           </div>
           <p className="text-xs text-slate-500">
-            Hoặc kéo thả trực tiếp thư mục ảnh bài làm của cả lớp vào đây. Ảnh được tự động nén trước khi gửi.
+            {mode === 'single'
+              ? 'Tất cả ảnh bạn thêm ở đây sẽ được đọc gộp thành 1 bài làm duy nhất của cùng 1 học sinh (ví dụ: Trang 1 trắc nghiệm, Trang 2–3 tự luận).'
+              : 'Mỗi ảnh tương ứng 1 học sinh riêng biệt. Ảnh được tự động nén trước khi gửi.'}
           </p>
         </div>
 
@@ -463,8 +694,202 @@ export function BatchGradeView({
         />
       </div>
 
-      {/* Queue Action Bar & Live Bandwidth/Token Stats */}
-      {queue.length > 0 && (
+      {/* SINGLE STUDENT MULTI-PAGE WORKSPACE */}
+      {mode === 'single' && (
+        <div className="space-y-4">
+          {singleError && (
+            <div className="text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-4 py-3">
+              {singleError}
+            </div>
+          )}
+
+          {singlePages.length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-xs text-slate-600 tabular-nums">
+                  <span className="font-semibold text-slate-900">
+                    {singlePages.length} trang ảnh
+                  </span>{' '}
+                  · Nén: {formatBytes(totalOrigBytes)} → {formatBytes(totalCompBytes)} (-{savedPct}%)
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={resetSingleStudent}
+                    disabled={singleBusy}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-600 border border-slate-300 rounded-lg hover:bg-slate-50 min-h-[40px] cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Làm mới</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={gradeSingleStudentMultiPage}
+                    disabled={singleBusy || compressingSingle || readySingleCount === 0}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 disabled:opacity-50 min-h-[42px] cursor-pointer"
+                  >
+                    {singleBusy ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Đang đọc gộp {readySingleCount} trang...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-4 h-4" />
+                        <span>Chấm 1 học sinh ({readySingleCount} trang)</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {/* Ordered Pages Grid */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+                {singlePages.map((page, idx) => (
+                  <div
+                    key={page.id}
+                    className="border border-slate-200 rounded-lg overflow-hidden bg-slate-50 flex flex-col"
+                  >
+                    <div className="relative aspect-[3/4] bg-slate-100">
+                      <img
+                        src={page.previewUrl}
+                        alt={`Trang ${idx + 1}`}
+                        className="w-full h-full object-cover"
+                      />
+                      <span className="absolute top-2 left-2 px-2 py-0.5 text-[11px] font-mono font-semibold bg-slate-900/80 text-white rounded">
+                        Trang {idx + 1}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => removeSinglePage(page.id)}
+                        aria-label={`Xóa trang ${idx + 1}`}
+                        className="absolute top-2 right-2 p-1.5 bg-white/90 text-slate-700 hover:text-rose-700 rounded-md shadow-sm cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="px-2 py-1.5 flex items-center justify-between gap-1 text-[11px] text-slate-600 bg-white border-t border-slate-200">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => moveSinglePage(idx, -1)}
+                        title="Đưa lên trước"
+                        className="p-1.5 rounded hover:bg-slate-100 disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                      </button>
+                      <span className="tabular-nums truncate">
+                        {page.status === 'compressing'
+                          ? 'Đang nén...'
+                          : formatBytes(page.compressedSize)}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={idx === singlePages.length - 1}
+                        onClick={() => moveSinglePage(idx, 1)}
+                        title="Đưa ra sau"
+                        className="p-1.5 rounded hover:bg-slate-100 disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Immediate Result Card */}
+          {singleResult && (
+            <div className="bg-white border border-emerald-300 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div>
+                  <div className="flex items-center gap-2 text-emerald-700 text-xs font-medium mb-1">
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>
+                      Đã lưu kết quả lớp {activeClass.name} ({singleResult.pages} trang ·{' '}
+                      {(singleResult.durationMs / 1000).toFixed(1)}s
+                      {singleResult.tokens > 0 ? ` · ${singleResult.tokens.toLocaleString('vi-VN')} token` : ''})
+                    </span>
+                  </div>
+                  <h2 className="text-lg font-bold text-slate-900">
+                    {singleResult.result.studentName}
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-0.5 font-mono">
+                    {singleResult.result.studentCode ? `SBD ${singleResult.result.studentCode} · ` : ''}
+                    Mã đề {singleResult.result.examCode}
+                  </p>
+                </div>
+
+                <div className="text-right">
+                  <p className="text-3xl font-mono font-bold text-teal-800 tabular-nums">
+                    {singleResult.result.totalScore.toFixed(2)}
+                    <span className="text-sm font-normal text-slate-500">
+                      /{singleResult.result.maxScore}đ
+                    </span>
+                  </p>
+                  <p className="text-xs text-slate-600 tabular-nums mt-0.5">
+                    TN: {singleResult.result.mcqScore.toFixed(2)}đ · TL:{' '}
+                    {singleResult.result.essayScore.toFixed(2)}đ
+                  </p>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-slate-200 text-sm">
+                <span className="font-medium text-slate-700">Các câu sai: </span>
+                <span className="text-rose-700 font-mono">
+                  {singleResult.result.wrongList.length > 0
+                    ? singleResult.result.wrongList.join(', ')
+                    : 'Không có (Đúng toàn bộ)'}
+                </span>
+              </div>
+
+              {singleResult.result.essayFeedback.length > 0 && (
+                <div className="space-y-2 pt-2">
+                  <p className="text-xs font-semibold text-slate-700">Nhận xét tự luận</p>
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
+                    {singleResult.result.essayFeedback.map((ef) => (
+                      <div key={ef.q} className="p-3 text-xs space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="font-mono font-semibold text-teal-800">{ef.q}</span>
+                          <span className="font-mono font-bold text-slate-900 tabular-nums">
+                            {ef.score}/{ef.maxPoints}đ
+                          </span>
+                        </div>
+                        {ef.studentSummary && (
+                          <p className="text-slate-600">Bài làm: {ef.studentSummary}</p>
+                        )}
+                        {ef.note && <p className="text-slate-800">{ef.note}</p>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={resetSingleStudent}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 min-h-[42px] cursor-pointer"
+                >
+                  <Camera className="w-4 h-4" />
+                  <span>Chấm học sinh tiếp theo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenResults}
+                  className="px-4 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 min-h-[42px] cursor-pointer"
+                >
+                  Xem bảng điểm
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* BATCH QUEUE WORKSPACE */}
+      {mode === 'batch' && queue.length > 0 && (
         <div className="space-y-4">
           <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 tabular-nums">
@@ -522,7 +947,6 @@ export function BatchGradeView({
             </div>
           </div>
 
-          {/* Queue Items List */}
           <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden">
             {queue.map((item) => (
               <div
