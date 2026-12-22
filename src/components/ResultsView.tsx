@@ -1,0 +1,658 @@
+import { useMemo, useState } from 'react';
+import {
+  Download,
+  Search,
+  Trash2,
+  X,
+  CheckCircle2,
+  AlertTriangle,
+  ChevronRight,
+  Save,
+} from 'lucide-react';
+import {
+  ClassGroupData,
+  ExamWithVersions,
+  GradingResultData,
+  StudentAnswersMap,
+  EssayFeedbackItem,
+} from '../types';
+import { classifyScore, evaluateStudentSheet } from '../lib/gradingEngine';
+
+interface ResultsViewProps {
+  ownerId: string;
+  classes: ClassGroupData[];
+  exams: ExamWithVersions[];
+  selectedClassId: string;
+  results: GradingResultData[];
+  loading: boolean;
+  onSelectClass: (classId: string) => void;
+  onExportClass: () => void;
+  onExportAllClasses: () => Promise<void>;
+  onUpdateResult: (updated: Omit<GradingResultData, 'createdAt' | 'updatedAt'>) => Promise<void>;
+  onDeleteResult: (resultId: string) => Promise<void>;
+}
+
+export function ResultsView({
+  ownerId,
+  classes,
+  exams,
+  selectedClassId,
+  results,
+  loading,
+  onSelectClass,
+  onExportClass,
+  onExportAllClasses,
+  onUpdateResult,
+  onDeleteResult,
+}: ResultsViewProps) {
+  const [subView, setSubView] = useState<'table' | 'analysis'>('table');
+  const [search, setSearch] = useState('');
+  const [filterMode, setFilterMode] = useState<'all' | 'review' | 'low'>('all');
+  const [exportingAll, setExportingAll] = useState(false);
+
+  // Student Detail / Manual Edit Drawer
+  const [editing, setEditing] = useState<GradingResultData | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editCode, setEditCode] = useState('');
+  const [editExamCode, setEditExamCode] = useState('');
+  const [editAnswers, setEditAnswers] = useState<StudentAnswersMap>({});
+  const [editEssay, setEditEssay] = useState<EssayFeedbackItem[]>([]);
+  const [editNote, setEditNote] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  const activeClass = classes.find((c) => c.id === selectedClassId);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return results.filter((r) => {
+      if (filterMode === 'review' && !r.needsReview) return false;
+      if (filterMode === 'low') {
+        const ratio = r.maxScore > 0 ? r.totalScore / r.maxScore : 0;
+        if (ratio >= 0.5) return false;
+      }
+      if (!q) return true;
+      return (
+        r.studentName.toLowerCase().includes(q) ||
+        r.studentCode.toLowerCase().includes(q) ||
+        r.examCode.toLowerCase().includes(q)
+      );
+    });
+  }, [results, search, filterMode]);
+
+  const itemAnalysis = useMemo(() => {
+    const map = new Map<
+      string,
+      { q: string; kind: string; topic: string; wrongCount: number; choices: Record<string, number> }
+    >();
+    for (const r of results) {
+      for (const wd of r.wrongDetails) {
+        const cur = map.get(wd.q) || {
+          q: wd.q,
+          kind: wd.kind,
+          topic: wd.topic,
+          wrongCount: 0,
+          choices: {},
+        };
+        cur.wrongCount += 1;
+        const c = wd.studentAns || 'Trống';
+        cur.choices[c] = (cur.choices[c] || 0) + 1;
+        map.set(wd.q, cur);
+      }
+    }
+    const denom = Math.max(1, results.length);
+    return Array.from(map.values())
+      .sort((a, b) => b.wrongCount - a.wrongCount)
+      .map((s) => {
+        const top = Object.entries(s.choices).sort((a, b) => b[1] - a[1])[0];
+        return {
+          ...s,
+          rate: Math.round((s.wrongCount / denom) * 1000) / 10,
+          commonWrong: top ? `${top[0]} (${top[1]} HS)` : '—',
+        };
+      });
+  }, [results]);
+
+  function openEditor(r: GradingResultData) {
+    setEditing(r);
+    setEditName(r.studentName);
+    setEditCode(r.studentCode);
+    setEditExamCode(r.examCode);
+    setEditAnswers({ ...r.studentAnswers });
+    setEditEssay(r.essayFeedback.map((e) => ({ ...e })));
+    setEditNote(r.reviewNote);
+  }
+
+  async function handleSaveEdit() {
+    if (!editing) return;
+    const exam = exams.find((e) => e.id === editing.examId);
+    const version =
+      exam?.versions[editExamCode] ||
+      (exam ? Object.values(exam.versions)[0] : undefined);
+
+    setSavingEdit(true);
+    try {
+      if (exam && version) {
+        const recalculated = evaluateStudentSheet({
+          id: editing.id,
+          ownerId,
+          classId: editing.classId,
+          examId: editing.examId,
+          maxScore: exam.maxScore,
+          version,
+          studentName: editName,
+          studentCode: editCode,
+          examCode: version.examCode,
+          studentAnswers: editAnswers,
+          essayFeedback: editEssay,
+          uncertain: [],
+          confidenceNote: editNote,
+        });
+        await onUpdateResult({ ...recalculated, needsReview: false });
+      } else {
+        await onUpdateResult({
+          id: editing.id,
+          ownerId: editing.ownerId,
+          classId: editing.classId,
+          examId: editing.examId,
+          studentName: editName.trim() || 'Chưa rõ tên',
+          studentCode: editCode.trim(),
+          examCode: editExamCode.trim(),
+          mcqScore: editing.mcqScore,
+          essayScore: editEssay.reduce((a, b) => a + (Number(b.score) || 0), 0),
+          totalScore:
+            Math.round(
+              (editing.mcqScore + editEssay.reduce((a, b) => a + (Number(b.score) || 0), 0)) * 100
+            ) / 100,
+          maxScore: editing.maxScore,
+          correctCount: editing.correctCount,
+          wrongCount: editing.wrongCount,
+          wrongList: editing.wrongList,
+          wrongDetails: editing.wrongDetails,
+          studentAnswers: editAnswers,
+          essayFeedback: editEssay,
+          needsReview: false,
+          reviewNote: editNote,
+        });
+      }
+      setEditing(null);
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+  async function handleExportAll() {
+    setExportingAll(true);
+    try {
+      await onExportAllClasses();
+    } finally {
+      setExportingAll(false);
+    }
+  }
+
+  const editingExam = editing ? exams.find((e) => e.id === editing.examId) : null;
+  const editingVersion =
+    editingExam?.versions[editExamCode] ||
+    (editingExam ? Object.values(editingExam.versions)[0] : null);
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+            Kết quả & tổng hợp câu sai
+          </h1>
+          <p className="text-sm text-slate-600 mt-1">
+            {activeClass ? `Lớp ${activeClass.name}` : 'Chưa chọn lớp'} · {results.length} bài đã lưu
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleExportAll}
+            disabled={exportingAll || classes.length === 0}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 min-h-[40px] cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            <span>{exportingAll ? 'Đang gom 20 lớp...' : 'Xuất tất cả lớp'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onExportClass}
+            disabled={results.length === 0}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-teal-700 rounded-lg hover:bg-teal-800 disabled:opacity-50 min-h-[40px] cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            <span>Xuất Excel lớp này</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Filter Toolbar */}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center gap-3">
+        <select
+          value={selectedClassId}
+          onChange={(e) => onSelectClass(e.target.value)}
+          className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white min-h-[40px] lg:w-44"
+        >
+          {classes.length === 0 && <option value="">Chưa có lớp</option>}
+          {classes.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.name} ({c.gradedCount})
+            </option>
+          ))}
+        </select>
+
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            placeholder="Tìm theo họ tên, SBD hoặc mã đề..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg min-h-[40px]"
+          />
+        </div>
+
+        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto no-scrollbar shrink-0">
+          {[
+            { id: 'all', label: 'Tất cả' },
+            { id: 'review', label: 'Cần rà soát' },
+            { id: 'low', label: 'Dưới 5đ' },
+          ].map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              onClick={() => setFilterMode(f.id as 'all' | 'review' | 'low')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
+                filterMode === f.id
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg shrink-0">
+          <button
+            type="button"
+            onClick={() => setSubView('table')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
+              subView === 'table'
+                ? 'bg-white text-teal-800 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Bảng điểm
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubView('analysis')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
+              subView === 'analysis'
+                ? 'bg-white text-teal-800 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Phân tích câu sai
+          </button>
+        </div>
+      </div>
+
+      {loading ? (
+        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3 animate-pulse">
+          {[1, 2, 3, 4].map((i) => (
+            <div key={i} className="h-10 bg-slate-100 rounded" />
+          ))}
+        </div>
+      ) : results.length === 0 ? (
+        <div className="bg-white border border-dashed border-slate-300 rounded-xl p-10 text-center text-sm text-slate-600">
+          Lớp này chưa có bài chấm nào. Chuyển sang mục <strong>Chấm bài</strong> để chụp hoặc tải ảnh bài làm.
+        </div>
+      ) : subView === 'analysis' ? (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+          <table className="w-full text-left border-collapse text-sm">
+            <thead>
+              <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 bg-slate-50/70">
+                <th className="py-3 px-4">Câu</th>
+                <th className="py-3 px-4">Loại</th>
+                <th className="py-3 px-4">Chủ đề</th>
+                <th className="py-3 px-4 text-right">Số HS sai</th>
+                <th className="py-3 px-4 text-right">Tỷ lệ sai</th>
+                <th className="py-3 px-4">Lỗi phổ biến</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {itemAnalysis.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-slate-500">
+                    Không có câu sai nào trong lớp này.
+                  </td>
+                </tr>
+              ) : (
+                itemAnalysis.map((row) => (
+                  <tr key={row.q} className="hover:bg-slate-50/80">
+                    <td className="py-3 px-4 font-mono font-semibold text-slate-900">{row.q}</td>
+                    <td className="py-3 px-4 text-slate-600">{row.kind}</td>
+                    <td className="py-3 px-4 text-slate-700">{row.topic}</td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-rose-700 font-medium">
+                      {row.wrongCount}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900">
+                      {row.rate}%
+                    </td>
+                    <td className="py-3 px-4 text-slate-600">{row.commonWrong}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <>
+          {/* Desktop High-Density Table */}
+          <div className="hidden md:block bg-white border border-slate-200 rounded-xl overflow-x-auto">
+            <table className="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 bg-slate-50/70">
+                  <th className="py-3 px-4">Học sinh</th>
+                  <th className="py-3 px-3">SBD</th>
+                  <th className="py-3 px-3">Mã đề</th>
+                  <th className="py-3 px-3 text-right">Điểm TN</th>
+                  <th className="py-3 px-3 text-right">Điểm TL</th>
+                  <th className="py-3 px-3 text-right">Tổng</th>
+                  <th className="py-3 px-4">Các câu sai</th>
+                  <th className="py-3 px-3">Trạng thái</th>
+                  <th className="py-3 px-3 text-right">Thao tác</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filtered.map((r) => (
+                  <tr
+                    key={r.id}
+                    onClick={() => openEditor(r)}
+                    className="hover:bg-slate-50 cursor-pointer transition-colors"
+                  >
+                    <td className="py-2.5 px-4 font-medium text-slate-900">{r.studentName}</td>
+                    <td className="py-2.5 px-3 font-mono text-xs text-slate-600 tabular-nums">
+                      {r.studentCode || '—'}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-xs text-slate-600">{r.examCode}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                      {r.mcqScore.toFixed(2)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                      {r.essayScore.toFixed(2)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-slate-900">
+                      {r.totalScore.toFixed(2)}
+                    </td>
+                    <td className="py-2.5 px-4 text-xs text-rose-700 max-w-[260px] truncate">
+                      {r.wrongList.length > 0 ? r.wrongList.join(', ') : 'Đúng hết'}
+                    </td>
+                    <td className="py-2.5 px-3 text-xs whitespace-nowrap">
+                      {r.needsReview ? (
+                        <span className="inline-flex items-center gap-1 text-amber-700 font-medium">
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          Rà soát
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-emerald-700">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          {classifyScore(r.totalScore, r.maxScore)}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 text-right">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteResult(r.id);
+                        }}
+                        title="Xóa bài"
+                        className="p-1.5 text-slate-400 hover:text-rose-700 rounded cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Mobile Touch-Friendly Card List */}
+          <div className="md:hidden bg-white border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden">
+            {filtered.map((r) => (
+              <button
+                key={r.id}
+                type="button"
+                onClick={() => openEditor(r)}
+                className="w-full text-left px-4 py-3.5 flex items-center gap-3 active:bg-slate-50 min-h-[64px] cursor-pointer"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <p className="text-sm font-semibold text-slate-900 truncate">
+                      {r.studentName}
+                    </p>
+                    {r.needsReview && (
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                    {r.studentCode ? `SBD ${r.studentCode} · ` : ''}Mã {r.examCode} ·{' '}
+                    {r.wrongList.length > 0 ? `Sai ${r.wrongList.length} câu` : 'Đúng hết'}
+                  </p>
+                  {r.wrongList.length > 0 && (
+                    <p className="text-xs text-rose-700 mt-0.5 truncate">
+                      {r.wrongList.join(', ')}
+                    </p>
+                  )}
+                </div>
+                <div className="text-right shrink-0">
+                  <p className="text-lg font-mono font-bold text-slate-900 tabular-nums">
+                    {r.totalScore.toFixed(2)}
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    {classifyScore(r.totalScore, r.maxScore)}
+                  </p>
+                </div>
+                <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+
+      {/* Detail & Manual Correction Drawer / Modal */}
+      {editing && (
+        <div
+          className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[2px] flex items-end md:items-center justify-center p-0 md:p-4"
+          onClick={() => setEditing(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full md:max-w-2xl max-h-[90vh] bg-white rounded-t-2xl md:rounded-xl border border-slate-200 flex flex-col overflow-hidden"
+          >
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">Chi tiết & chỉnh sửa bài chấm</h2>
+                <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                  TN: {editing.mcqScore}đ · TL: {editing.essayScore}đ · Tổng: {editing.totalScore}/{editing.maxScore}đ
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditing(null)}
+                className="p-2 text-slate-500 hover:text-slate-900 rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-slate-700">Họ và tên</span>
+                  <input
+                    type="text"
+                    value={editName}
+                    onChange={(e) => setEditName(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-slate-700">SBD / Mã HS</span>
+                  <input
+                    type="text"
+                    value={editCode}
+                    onChange={(e) => setEditCode(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-slate-700">Mã đề</span>
+                  {editingExam ? (
+                    <select
+                      value={editExamCode}
+                      onChange={(e) => setEditExamCode(e.target.value)}
+                      className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+                    >
+                      {editingExam.examCodes.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={editExamCode}
+                      onChange={(e) => setEditExamCode(e.target.value)}
+                      className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                    />
+                  )}
+                </label>
+              </div>
+
+              {editingVersion && editingVersion.mcqItems.length > 0 && (
+                <div className="space-y-2">
+                  <h3 className="text-xs font-semibold text-slate-700">
+                    Đáp án trắc nghiệm HS (chỉnh để tự chấm lại)
+                  </h3>
+                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+                    {editingVersion.mcqItems.map((m) => {
+                      const val = editAnswers[`M${m.q}`] || '';
+                      const ok = val.toUpperCase() === m.answer.toUpperCase();
+                      return (
+                        <div
+                          key={m.q}
+                          className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg border text-xs ${
+                            ok ? 'border-emerald-200 bg-emerald-50/40' : 'border-rose-200 bg-rose-50/50'
+                          }`}
+                        >
+                          <span className="font-mono text-slate-600">C{m.q}</span>
+                          <select
+                            value={val}
+                            onChange={(e) =>
+                              setEditAnswers((prev) => ({ ...prev, [`M${m.q}`]: e.target.value }))
+                            }
+                            className="font-mono font-bold bg-transparent focus:outline-none cursor-pointer"
+                          >
+                            <option value="">-</option>
+                            {['A', 'B', 'C', 'D'].map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {editEssay.length > 0 && (
+                <div className="space-y-2">
+                  <h3 className="text-xs font-semibold text-slate-700">Điểm & nhận xét tự luận</h3>
+                  {editEssay.map((es, idx) => (
+                    <div key={es.q} className="border border-slate-200 rounded-lg p-3 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-mono font-semibold text-teal-800">{es.q}</span>
+                        <label className="inline-flex items-center gap-1.5 text-xs">
+                          <span>Điểm</span>
+                          <input
+                            type="number"
+                            step="0.25"
+                            min={0}
+                            max={es.maxPoints}
+                            value={es.score}
+                            onChange={(e) => {
+                              const next = Number(e.target.value) || 0;
+                              setEditEssay((prev) =>
+                                prev.map((it, i) => (i === idx ? { ...it, score: next } : it))
+                              );
+                            }}
+                            className="w-16 text-right font-mono px-2 py-1 border border-slate-300 rounded tabular-nums"
+                          />
+                          <span className="text-slate-500">/{es.maxPoints}</span>
+                        </label>
+                      </div>
+                      {es.studentSummary && (
+                        <p className="text-xs text-slate-600">Bài làm: {es.studentSummary}</p>
+                      )}
+                      <input
+                        type="text"
+                        value={es.note}
+                        onChange={(e) =>
+                          setEditEssay((prev) =>
+                            prev.map((it, i) => (i === idx ? { ...it, note: e.target.value } : it))
+                          )
+                        }
+                        placeholder="Ghi chú chấm tự luận"
+                        className="w-full text-xs px-2.5 py-1.5 border border-slate-200 rounded"
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-slate-700">Ghi chú giáo viên</span>
+                <input
+                  type="text"
+                  value={editNote}
+                  onChange={(e) => setEditNote(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </label>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 px-5 py-3.5 border-t border-slate-200 bg-slate-50">
+              <button
+                type="button"
+                onClick={() => setEditing(null)}
+                className="px-4 py-2 text-sm text-slate-700 border border-slate-300 bg-white rounded-lg hover:bg-slate-50 min-h-[40px] cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveEdit}
+                disabled={savingEdit}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 disabled:opacity-60 min-h-[40px] cursor-pointer"
+              >
+                <Save className="w-4 h-4" />
+                <span>{savingEdit ? 'Đang lưu...' : 'Lưu & tính lại điểm'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,326 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default deny catch-all (Global Safety Net)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidCode(code) {
+      return code is string && code.size() >= 1 && code.size() <= 24 && code.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidOptionalString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isValidNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isValidNumber(val, minVal, maxVal) {
+      return (val is int || val is float) && val >= minVal && val <= maxVal;
+    }
+
+    function isValidInt(val, minVal, maxVal) {
+      return val is int && val >= minVal && val <= maxVal;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidExam(data) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'subject', 'maxScore',
+          'mcqCount', 'tfCount', 'saCount', 'essayCount',
+          'examCodes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'subject', 'maxScore',
+          'mcqCount', 'tfCount', 'saCount', 'essayCount',
+          'examCodes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidNonEmptyString(data.title, 160)
+        && isValidNonEmptyString(data.subject, 80)
+        && isValidNumber(data.maxScore, 0.5, 1000)
+        && isValidInt(data.mcqCount, 0, 200)
+        && isValidInt(data.tfCount, 0, 50)
+        && isValidInt(data.saCount, 0, 50)
+        && isValidInt(data.essayCount, 0, 30)
+        && data.examCodes is list
+        && data.examCodes.size() >= 1
+        && data.examCodes.size() <= 12
+        && data.examCodes[0] is string
+        && data.examCodes[0].size() >= 1
+        && data.examCodes[0].size() <= 24
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExamVersion(data, expectedExamId) {
+      return data.keys().hasAll([
+          'ownerId', 'examId', 'examCode',
+          'mcqItems', 'tfItems', 'saItems', 'essayItems',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'examId', 'examCode',
+          'mcqItems', 'tfItems', 'saItems', 'essayItems',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.examId)
+        && data.examId == expectedExamId
+        && isValidCode(data.examCode)
+        && data.mcqItems is list
+        && data.mcqItems.size() <= 100
+        && (data.mcqItems.size() == 0 || data.mcqItems[0] is map)
+        && data.tfItems is list
+        && data.tfItems.size() <= 40
+        && (data.tfItems.size() == 0 || data.tfItems[0] is map)
+        && data.saItems is list
+        && data.saItems.size() <= 40
+        && (data.saItems.size() == 0 || data.saItems[0] is map)
+        && data.essayItems is list
+        && data.essayItems.size() <= 20
+        && (data.essayItems.size() == 0 || data.essayItems[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClassGroup(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'grade', 'targetCount',
+          'gradedCount', 'avgScore', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'grade', 'targetCount',
+          'gradedCount', 'avgScore', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidNonEmptyString(data.name, 60)
+        && isValidNonEmptyString(data.grade, 30)
+        && isValidInt(data.targetCount, 1, 200)
+        && isValidInt(data.gradedCount, 0, 500)
+        && isValidNumber(data.avgScore, 0, 1000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGradingResult(data, expectedClassId) {
+      return data.keys().hasAll([
+          'ownerId', 'classId', 'examId',
+          'studentName', 'studentCode', 'examCode',
+          'mcqScore', 'essayScore', 'totalScore', 'maxScore',
+          'correctCount', 'wrongCount', 'wrongList', 'wrongDetails',
+          'studentAnswers', 'essayFeedback', 'needsReview', 'reviewNote',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'classId', 'examId',
+          'studentName', 'studentCode', 'examCode',
+          'mcqScore', 'essayScore', 'totalScore', 'maxScore',
+          'correctCount', 'wrongCount', 'wrongList', 'wrongDetails',
+          'studentAnswers', 'essayFeedback', 'needsReview', 'reviewNote',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.classId)
+        && data.classId == expectedClassId
+        && isValidId(data.examId)
+        && isValidNonEmptyString(data.studentName, 120)
+        && isValidOptionalString(data.studentCode, 40)
+        && isValidOptionalString(data.examCode, 24)
+        && isValidNumber(data.mcqScore, 0, 1000)
+        && isValidNumber(data.essayScore, 0, 1000)
+        && isValidNumber(data.totalScore, 0, 1000)
+        && isValidNumber(data.maxScore, 0.5, 1000)
+        && isValidInt(data.correctCount, 0, 300)
+        && isValidInt(data.wrongCount, 0, 300)
+        && data.wrongList is list
+        && data.wrongList.size() <= 150
+        && (data.wrongList.size() == 0 || data.wrongList[0] is string)
+        && data.wrongDetails is list
+        && data.wrongDetails.size() <= 150
+        && (data.wrongDetails.size() == 0 || data.wrongDetails[0] is map)
+        && data.studentAnswers is map
+        && data.studentAnswers.size() <= 200
+        && data.essayFeedback is list
+        && data.essayFeedback.size() <= 20
+        && (data.essayFeedback.size() == 0 || data.essayFeedback[0] is map)
+        && data.needsReview is bool
+        && isValidOptionalString(data.reviewNote, 400)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection: exams ---
+    match /exams/{examId} {
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow get: if isSignedIn() && isValidId(examId) && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(examId)
+        && isValidExam(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(examId)
+        && isValidExam(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'subject', 'maxScore',
+          'mcqCount', 'tfCount', 'saCount', 'essayCount',
+          'examCodes', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(examId)
+        && existing().ownerId == request.auth.uid;
+
+      // Subcollection: versions (Answer keys per exam code)
+      match /versions/{versionId} {
+        allow list: if isSignedIn()
+          && existing().ownerId == request.auth.uid;
+
+        allow get: if isSignedIn()
+          && isValidId(examId)
+          && isValidId(versionId)
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/exams/$(examId)).data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(examId)
+          && isValidId(versionId)
+          && isValidExamVersion(incoming(), examId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && get(/databases/$(database)/documents/exams/$(examId)).data.ownerId == request.auth.uid;
+
+        allow update: if isVerifiedUser()
+          && isValidId(examId)
+          && isValidId(versionId)
+          && isValidExamVersion(incoming(), examId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().examId == existing().examId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'examCode', 'mcqItems', 'tfItems', 'saItems', 'essayItems', 'updatedAt'
+          ])
+          && get(/databases/$(database)/documents/exams/$(examId)).data.ownerId == request.auth.uid;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(examId)
+          && isValidId(versionId)
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/exams/$(examId)).data.ownerId == request.auth.uid;
+      }
+    }
+
+    // --- Collection: classes ---
+    match /classes/{classId} {
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow get: if isSignedIn() && isValidId(classId) && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(classId)
+        && isValidClassGroup(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(classId)
+        && isValidClassGroup(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'grade', 'targetCount', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['gradedCount', 'avgScore', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'grade', 'targetCount', 'gradedCount', 'avgScore', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(classId)
+        && existing().ownerId == request.auth.uid;
+
+      // Subcollection: results (Compact student grading records)
+      match /results/{resultId} {
+        allow list: if isSignedIn()
+          && existing().ownerId == request.auth.uid;
+
+        allow get: if isSignedIn()
+          && isValidId(classId)
+          && isValidId(resultId)
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/classes/$(classId)).data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(classId)
+          && isValidId(resultId)
+          && isValidGradingResult(incoming(), classId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && get(/databases/$(database)/documents/classes/$(classId)).data.ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/exams/$(incoming().examId)).data.ownerId == request.auth.uid;
+
+        allow update: if isVerifiedUser()
+          && isValidId(classId)
+          && isValidId(resultId)
+          && isValidGradingResult(incoming(), classId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().classId == existing().classId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'examId', 'studentName', 'studentCode', 'examCode',
+            'mcqScore', 'essayScore', 'totalScore', 'maxScore',
+            'correctCount', 'wrongCount', 'wrongList', 'wrongDetails',
+            'studentAnswers', 'essayFeedback', 'needsReview', 'reviewNote',
+            'updatedAt'
+          ])
+          && get(/databases/$(database)/documents/classes/$(classId)).data.ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/exams/$(incoming().examId)).data.ownerId == request.auth.uid;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(classId)
+          && isValidId(resultId)
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/classes/$(classId)).data.ownerId == request.auth.uid;
+      }
+    }
+  }
+}

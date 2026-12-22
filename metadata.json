@@ -1,0 +1,6 @@
+{
+  "name": "ChấmBài",
+  "description": "Chấm điểm tự động bài thi trắc nghiệm và tự luận từ hình ảnh, tổng hợp câu sai ra Excel, tối ưu cho 20 lớp trên điện thoại và máy tính.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

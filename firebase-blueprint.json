@@ -1,0 +1,351 @@
+{
+  "entities": {
+    "Exam": {
+      "title": "Exam",
+      "description": "Metadata for an exam blueprint containing multiple-choice, true/false, short-answer, and essay sections.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning teacher.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Exam title (e.g., Kiểm tra giữa kỳ I - Toán 12).",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "subject": {
+          "type": "string",
+          "description": "Subject name (e.g., Toán, Vật lí, Tiếng Anh).",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "maxScore": {
+          "type": "number",
+          "description": "Maximum total score for the exam (usually 10)."
+        },
+        "mcqCount": {
+          "type": "integer",
+          "description": "Number of standard multiple-choice questions."
+        },
+        "tfCount": {
+          "type": "integer",
+          "description": "Number of 4-statement true/false questions."
+        },
+        "saCount": {
+          "type": "integer",
+          "description": "Number of short-answer numeric/text questions."
+        },
+        "essayCount": {
+          "type": "integer",
+          "description": "Number of essay/constructed-response questions."
+        },
+        "examCodes": {
+          "type": "array",
+          "description": "Bounded list of exam version codes (up to 12 codes)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "subject",
+        "maxScore",
+        "mcqCount",
+        "tfCount",
+        "saCount",
+        "essayCount",
+        "examCodes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ExamVersion": {
+      "title": "ExamVersion",
+      "description": "Answer key for a single exam code version under an Exam.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning teacher.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "examId": {
+          "type": "string",
+          "description": "Parent Exam document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "examCode": {
+          "type": "string",
+          "description": "Version code such as 101, 102, A, B.",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mcqItems": {
+          "type": "array",
+          "description": "List of multiple-choice answer key entries (max 100)."
+        },
+        "tfItems": {
+          "type": "array",
+          "description": "List of true/false answer key entries (max 40)."
+        },
+        "saItems": {
+          "type": "array",
+          "description": "List of short-answer key entries (max 40)."
+        },
+        "essayItems": {
+          "type": "array",
+          "description": "List of essay rubric entries (max 20)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "examId",
+        "examCode",
+        "mcqItems",
+        "tfItems",
+        "saItems",
+        "essayItems",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ClassGroup": {
+      "title": "ClassGroup",
+      "description": "A school class managed by the teacher (e.g., 12A1 with up to 50 students).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning teacher.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Class name (e.g., 12A1).",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "grade": {
+          "type": "string",
+          "description": "Grade level (e.g., Khối 12).",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "targetCount": {
+          "type": "integer",
+          "description": "Expected number of students in the class."
+        },
+        "gradedCount": {
+          "type": "integer",
+          "description": "Cached count of graded submissions."
+        },
+        "avgScore": {
+          "type": "number",
+          "description": "Cached average score."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "grade",
+        "targetCount",
+        "gradedCount",
+        "avgScore",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GradingResult": {
+      "title": "GradingResult",
+      "description": "Compact grading result for a single student paper (no base64 images stored).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning teacher.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "classId": {
+          "type": "string",
+          "description": "Parent ClassGroup document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "examId": {
+          "type": "string",
+          "description": "Referenced Exam document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentName": {
+          "type": "string",
+          "description": "Student full name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "studentCode": {
+          "type": "string",
+          "description": "Student ID or exam seat number (SBD).",
+          "maxLength": 40
+        },
+        "examCode": {
+          "type": "string",
+          "description": "Detected or selected exam version code.",
+          "maxLength": 24
+        },
+        "mcqScore": {
+          "type": "number",
+          "description": "Objective score (MCQ + TF + SA)."
+        },
+        "essayScore": {
+          "type": "number",
+          "description": "Essay / constructed-response score."
+        },
+        "totalScore": {
+          "type": "number",
+          "description": "Combined total score."
+        },
+        "maxScore": {
+          "type": "number",
+          "description": "Maximum possible score."
+        },
+        "correctCount": {
+          "type": "integer",
+          "description": "Count of fully correct objective items."
+        },
+        "wrongCount": {
+          "type": "integer",
+          "description": "Count of wrong or incomplete items."
+        },
+        "wrongList": {
+          "type": "array",
+          "description": "Bounded list of wrong question identifiers (max 150)."
+        },
+        "wrongDetails": {
+          "type": "array",
+          "description": "Bounded list of structured wrong-question details for Excel export (max 150)."
+        },
+        "studentAnswers": {
+          "type": "object",
+          "description": "Compact map of raw objective answers detected or corrected."
+        },
+        "essayFeedback": {
+          "type": "array",
+          "description": "Bounded list of per-question essay grading results (max 20)."
+        },
+        "needsReview": {
+          "type": "boolean",
+          "description": "Whether teacher should review uncertain detections or essay scores."
+        },
+        "reviewNote": {
+          "type": "string",
+          "description": "Short teacher or OCR note.",
+          "maxLength": 400
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "classId",
+        "examId",
+        "studentName",
+        "studentCode",
+        "examCode",
+        "mcqScore",
+        "essayScore",
+        "totalScore",
+        "maxScore",
+        "correctCount",
+        "wrongCount",
+        "wrongList",
+        "wrongDetails",
+        "studentAnswers",
+        "essayFeedback",
+        "needsReview",
+        "reviewNote",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/exams/{examId}": {
+      "schema": {
+        "$ref": "#/entities/Exam"
+      },
+      "description": "Exam blueprints owned by individual teachers."
+    },
+    "/exams/{examId}/versions/{versionId}": {
+      "schema": {
+        "$ref": "#/entities/ExamVersion"
+      },
+      "description": "Answer key versions belonging to an exam."
+    },
+    "/classes/{classId}": {
+      "schema": {
+        "$ref": "#/entities/ClassGroup"
+      },
+      "description": "Classes (e.g., 12A1 to 12A20) owned by individual teachers."
+    },
+    "/classes/{classId}/results/{resultId}": {
+      "schema": {
+        "$ref": "#/entities/GradingResult"
+      },
+      "description": "Compact student grading records belonging to a class."
+    }
+  }
+}
