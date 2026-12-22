@@ -30,6 +30,66 @@ interface GradeSheetBody {
   pageIndex?: number;
   pageTotal?: number;
   stream?: boolean;
+  preferredModel?: string;
+}
+
+type PreferredModelId = 'auto' | 'gemini-helium' | 'gemini-3.5-flash-lite' | 'groq' | 'openrouter';
+
+const ALLOWED_PREFERRED_MODELS = new Set<PreferredModelId>([
+  'auto',
+  'gemini-helium',
+  'gemini-3.5-flash-lite',
+  'groq',
+  'openrouter',
+]);
+
+function normalizePreferredModel(raw: unknown): PreferredModelId {
+  if (typeof raw === 'string' && ALLOWED_PREFERRED_MODELS.has(raw as PreferredModelId)) {
+    return raw as PreferredModelId;
+  }
+  return 'auto';
+}
+
+function getProvidersList() {
+  const hasGemini = Boolean(process.env.GEMINI_API_KEY);
+  const hasGroq = Boolean(process.env.GROQ_API_KEY);
+  const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
+  return [
+    {
+      id: 'auto',
+      label: 'Tự động (khuyên dùng)',
+      desc: 'Tự ưu tiên Gemini Helium, chuyển Flash Lite / dự phòng khi chạm hạn mức',
+      available: hasGemini || hasGroq || hasOpenRouter,
+    },
+    {
+      id: 'gemini-helium',
+      label: 'Gemini Helium',
+      desc: 'Đọc chữ viết tay & giấy thi thấm mực chính xác nhất',
+      available: hasGemini,
+    },
+    {
+      id: 'gemini-3.5-flash-lite',
+      label: 'Gemini 3.5 Flash Lite',
+      desc: 'Nhanh, có hạn mức miễn phí riêng với Helium',
+      available: hasGemini,
+    },
+    {
+      id: 'groq',
+      label: 'Groq Vision',
+      desc: hasGroq
+        ? `Model: ${process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b'}`
+        : 'Chưa cấu hình GROQ_API_KEY trên máy chủ',
+      available: hasGroq,
+    },
+    {
+      id: 'openrouter',
+      label: 'OpenRouter Free Vision',
+      desc: hasOpenRouter
+        ? `Model: ${process.env.OPENROUTER_VISION_MODEL || 'openrouter/free'}`
+        : 'Chưa cấu hình OPENROUTER_API_KEY trên máy chủ',
+      available: hasOpenRouter,
+    },
+  ];
 }
 
 const ALLOWED_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
@@ -363,6 +423,7 @@ async function callOpenAiCompatibleVision(params: {
 async function runWithProviderFallback(params: {
   images: Array<{ data: string; mimeType: string }>;
   prompt: string;
+  preferredModel?: PreferredModelId;
   onProgress?: () => void;
 }): Promise<{ data: Record<string, unknown>; usage: { inputTokens?: number; outputTokens?: number }; provider: string }> {
   const inputBlocks: Array<
@@ -380,106 +441,120 @@ async function runWithProviderFallback(params: {
   });
   inputBlocks.push({ type: 'text', text: params.prompt });
 
+  const preferred = params.preferredModel || 'auto';
   let lastError: unknown;
 
-  // 1. Primary Gemini chain: gemini-helium -> gemini-3.5-flash-lite (separate free quota!)
-  if (process.env.GEMINI_API_KEY) {
-    const geminiModels: Array<{ model: 'gemini-helium' | 'gemini-3.5-flash-lite'; thinking: 'low' | 'minimal' }> = [
-      { model: 'gemini-helium', thinking: 'low' },
-      { model: 'gemini-3.5-flash-lite', thinking: 'low' },
-    ];
+  const tryGeminiModel = async (model: 'gemini-helium' | 'gemini-3.5-flash-lite') => {
+    const timeoutErr = new Error('DEADLINE_EXCEEDED: provider timed out');
+    return await Promise.race([
+      (async () => {
+        const stream = await ai.interactions.create({
+          model,
+          system_instruction:
+            'Bạn là chuyên gia OMR/OCR phiếu thi và giấy thi viết tay Việt Nam. Bỏ qua chữ thấm mực ngược từ mặt sau. Chỉ xuất JSON chuẩn theo schema.',
+          input: inputBlocks,
+          generation_config: { thinking_level: 'low' },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: getResponseSchema(),
+          },
+          stream: true,
+          store: false,
+        });
 
-    for (const candidate of geminiModels) {
-      try {
-        const timeoutErr = new Error('DEADLINE_EXCEEDED: provider timed out');
-        const result = await Promise.race([
-          (async () => {
-            const stream = await ai.interactions.create({
-              model: candidate.model,
-              system_instruction:
-                'Bạn là chuyên gia OMR/OCR phiếu thi và giấy thi viết tay Việt Nam. Bỏ qua chữ thấm mực ngược từ mặt sau. Chỉ xuất JSON chuẩn theo schema.',
-              input: inputBlocks,
-              generation_config: { thinking_level: candidate.thinking },
-              response_format: {
-                type: 'text',
-                mime_type: 'application/json',
-                schema: getResponseSchema(),
-              },
-              stream: true,
-              store: false,
-            });
+        let accumulated = '';
+        let usage: { inputTokens?: number; outputTokens?: number } = {};
+        let lastTick = 0;
 
-            let accumulated = '';
-            let usage: { inputTokens?: number; outputTokens?: number } = {};
-            let lastTick = 0;
-
-            for await (const event of stream) {
-              if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
-                accumulated += event.delta.text;
-                const now = Date.now();
-                if (now - lastTick > 600) {
-                  lastTick = now;
-                  params.onProgress?.();
-                }
-              } else if (event.event_type === 'interaction.completed') {
-                usage = extractUsage(event.interaction);
-              }
+        for await (const event of stream) {
+          if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+            accumulated += event.delta.text;
+            const now = Date.now();
+            if (now - lastTick > 600) {
+              lastTick = now;
+              params.onProgress?.();
             }
-
-            const cleaned = cleanJsonText(accumulated);
-            if (!cleaned) throw new Error('EMPTY_MODEL_OUTPUT');
-            const parsed = sanitizeParsedResult(JSON.parse(cleaned) as Record<string, unknown>);
-            return { data: parsed, usage, provider: candidate.model };
-          })(),
-          new Promise<never>((_, reject) => setTimeout(() => reject(timeoutErr), 18_000)),
-        ]);
-        return result;
-      } catch (err) {
-        lastError = err;
-        console.warn(`[grade-sheet] ${candidate.model} failed:`, err instanceof Error ? err.message : err);
-        const msg = String(err);
-        if (isRateLimitError(err) || msg.includes('DEADLINE_EXCEEDED') || msg.includes('EMPTY_MODEL_OUTPUT')) {
-          continue;
+          } else if (event.event_type === 'interaction.completed') {
+            usage = extractUsage(event.interaction);
+          }
         }
-        break;
+
+        const cleaned = cleanJsonText(accumulated);
+        if (!cleaned) throw new Error('EMPTY_MODEL_OUTPUT');
+        const parsed = sanitizeParsedResult(JSON.parse(cleaned) as Record<string, unknown>);
+        return { data: parsed, usage, provider: model };
+      })(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(timeoutErr), 20_000)),
+    ]);
+  };
+
+  const tryGroq = async () => {
+    params.onProgress?.();
+    const groqRes = await callOpenAiCompatibleVision({
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: process.env.GROQ_API_KEY!,
+      model: process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b',
+      prompt: params.prompt,
+      images: params.images,
+    });
+    return { ...groqRes, provider: 'groq' };
+  };
+
+  const tryOpenRouter = async () => {
+    params.onProgress?.();
+    const orRes = await callOpenAiCompatibleVision({
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      apiKey: process.env.OPENROUTER_API_KEY!,
+      model: process.env.OPENROUTER_VISION_MODEL || 'openrouter/free',
+      prompt: params.prompt,
+      images: params.images,
+      extraHeaders: { 'X-Title': 'ChamBai' },
+    });
+    return { ...orRes, provider: 'openrouter' };
+  };
+
+  // Build ordered attempt list honoring user's selected preferredModel first
+  const attempts: Array<{ id: string; run: () => Promise<{ data: Record<string, unknown>; usage: { inputTokens?: number; outputTokens?: number }; provider: string }> }> = [];
+  const hasGemini = Boolean(process.env.GEMINI_API_KEY);
+  const hasGroq = Boolean(process.env.GROQ_API_KEY);
+  const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
+
+  const pushIf = (id: string) => {
+    if (attempts.some((a) => a.id === id)) return;
+    if ((id === 'gemini-helium' || id === 'gemini-3.5-flash-lite') && hasGemini) {
+      attempts.push({ id, run: () => tryGeminiModel(id) });
+    } else if (id === 'groq' && hasGroq) {
+      attempts.push({ id, run: tryGroq });
+    } else if (id === 'openrouter' && hasOpenRouter) {
+      attempts.push({ id, run: tryOpenRouter });
+    }
+  };
+
+  if (preferred !== 'auto') pushIf(preferred);
+  pushIf('gemini-helium');
+  pushIf('gemini-3.5-flash-lite');
+  pushIf('groq');
+  pushIf('openrouter');
+
+  for (const attempt of attempts) {
+    try {
+      return await attempt.run();
+    } catch (err) {
+      lastError = err;
+      console.warn(`[grade-sheet] ${attempt.id} failed:`, err instanceof Error ? err.message : err);
+      const msg = String(err);
+      if (
+        isRateLimitError(err) ||
+        msg.includes('DEADLINE_EXCEEDED') ||
+        msg.includes('EMPTY_MODEL_OUTPUT') ||
+        attempt.id === 'groq' ||
+        attempt.id === 'openrouter'
+      ) {
+        continue;
       }
-    }
-  }
-
-  // 2. Optional FREE fallback: Groq Vision (configured via GROQ_API_KEY env var)
-  if (process.env.GROQ_API_KEY) {
-    try {
-      params.onProgress?.();
-      const groqRes = await callOpenAiCompatibleVision({
-        url: 'https://api.groq.com/openai/v1/chat/completions',
-        apiKey: process.env.GROQ_API_KEY,
-        model: process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b',
-        prompt: params.prompt,
-        images: params.images,
-      });
-      return { ...groqRes, provider: 'groq' };
-    } catch (err) {
-      lastError = err;
-      console.warn('[grade-sheet] groq fallback failed:', err instanceof Error ? err.message : err);
-    }
-  }
-
-  // 3. Optional FREE fallback: OpenRouter free vision router (configured via OPENROUTER_API_KEY env var)
-  if (process.env.OPENROUTER_API_KEY) {
-    try {
-      params.onProgress?.();
-      const orRes = await callOpenAiCompatibleVision({
-        url: 'https://openrouter.ai/api/v1/chat/completions',
-        apiKey: process.env.OPENROUTER_API_KEY,
-        model: process.env.OPENROUTER_VISION_MODEL || 'openrouter/free',
-        prompt: params.prompt,
-        images: params.images,
-        extraHeaders: { 'X-Title': 'ChamBai' },
-      });
-      return { ...orRes, provider: 'openrouter' };
-    } catch (err) {
-      lastError = err;
-      console.warn('[grade-sheet] openrouter fallback failed:', err instanceof Error ? err.message : err);
+      // If user explicitly asked for a specific Gemini model and it hit a hard error, stop
+      if (preferred === attempt.id) break;
     }
   }
 
@@ -492,6 +567,10 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  app.get('/api/providers', (_req, res) => {
+    res.json({ providers: getProvidersList() });
   });
 
   app.post('/api/grade-sheet', async (req, res) => {
@@ -516,6 +595,7 @@ async function startServer() {
     }
 
     const prompt = buildAccurateMcqPrompt(body!, normalizedImages.length);
+    const preferredModel = normalizePreferredModel(body?.preferredModel);
     const wantsStream = Boolean(body?.stream);
 
     if (wantsStream) {
@@ -538,11 +618,15 @@ async function startServer() {
         const result = await runWithProviderFallback({
           images: normalizedImages,
           prompt,
+          preferredModel,
           onProgress: () => sendLine({ type: 'progress' }),
         });
         clearInterval(heartbeat);
         console.log(`[grade-sheet] Graded via ${result.provider}`);
-        sendLine({ type: 'result', data: { ...result.data, usage: result.usage } });
+        sendLine({
+          type: 'result',
+          data: { ...result.data, usage: result.usage, provider: result.provider },
+        });
         res.end();
         return;
       } catch (err) {
@@ -564,9 +648,10 @@ async function startServer() {
       const result = await runWithProviderFallback({
         images: normalizedImages,
         prompt,
+        preferredModel,
       });
       console.log(`[grade-sheet] Graded via ${result.provider}`);
-      res.json({ ...result.data, usage: result.usage });
+      res.json({ ...result.data, usage: result.usage, provider: result.provider });
     } catch (err) {
       console.error('[grade-sheet] Error:', err);
       const mapped = mapGeminiError(err);

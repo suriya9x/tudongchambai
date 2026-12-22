@@ -133,6 +133,7 @@ export interface ParsedAiSheet {
     inputTokens?: number;
     outputTokens?: number;
   };
+  provider?: string;
 }
 
 export type CompressionPreset = 'fast' | 'balanced' | 'high';

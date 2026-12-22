@@ -31,6 +31,24 @@ interface GradeSheetBody {
   pageIndex?: number;
   pageTotal?: number;
   stream?: boolean;
+  preferredModel?: string;
+}
+
+type PreferredModelId = 'auto' | 'gemini-helium' | 'gemini-3.5-flash-lite' | 'groq' | 'openrouter';
+
+const ALLOWED_PREFERRED_MODELS = new Set<PreferredModelId>([
+  'auto',
+  'gemini-helium',
+  'gemini-3.5-flash-lite',
+  'groq',
+  'openrouter',
+]);
+
+function normalizePreferredModel(raw: unknown): PreferredModelId {
+  if (typeof raw === 'string' && ALLOWED_PREFERRED_MODELS.has(raw as PreferredModelId)) {
+    return raw as PreferredModelId;
+  }
+  return 'auto';
 }
 
 const ALLOWED_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
@@ -364,6 +382,7 @@ async function callOpenAiCompatibleVision(params: {
 async function runWithProviderFallback(params: {
   images: Array<{ data: string; mimeType: string }>;
   prompt: string;
+  preferredModel?: PreferredModelId;
   onProgress?: () => void;
 }): Promise<{ data: Record<string, unknown>; usage: { inputTokens?: number; outputTokens?: number }; provider: string }> {
   const inputBlocks: Array<
@@ -381,108 +400,124 @@ async function runWithProviderFallback(params: {
   });
   inputBlocks.push({ type: 'text', text: params.prompt });
 
+  const preferred = params.preferredModel || 'auto';
   let lastError: unknown;
 
-  if (process.env.GEMINI_API_KEY) {
-    const ai = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
+  const hasGemini = Boolean(process.env.GEMINI_API_KEY);
+  const hasGroq = Boolean(process.env.GROQ_API_KEY);
+  const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
+  const ai = hasGemini
+    ? new GoogleGenAI({
+        apiKey: process.env.GEMINI_API_KEY,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      })
+    : null;
 
-    const geminiModels: Array<{ model: 'gemini-helium' | 'gemini-3.5-flash-lite'; thinking: 'low' | 'minimal' }> = [
-      { model: 'gemini-helium', thinking: 'low' },
-      { model: 'gemini-3.5-flash-lite', thinking: 'low' },
-    ];
+  const tryGeminiModel = async (model: 'gemini-helium' | 'gemini-3.5-flash-lite') => {
+    const timeoutErr = new Error('DEADLINE_EXCEEDED: provider timed out');
+    return await Promise.race([
+      (async () => {
+        const stream = await ai!.interactions.create({
+          model,
+          system_instruction:
+            'Bạn là chuyên gia OMR/OCR phiếu thi và giấy thi viết tay Việt Nam. Bỏ qua chữ thấm mực ngược từ mặt sau. Chỉ xuất JSON chuẩn theo schema.',
+          input: inputBlocks,
+          generation_config: { thinking_level: 'low' },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: getResponseSchema(),
+          },
+          stream: true,
+          store: false,
+        });
 
-    for (const candidate of geminiModels) {
-      try {
-        const timeoutErr = new Error('DEADLINE_EXCEEDED: provider timed out');
-        const result = await Promise.race([
-          (async () => {
-            const stream = await ai.interactions.create({
-              model: candidate.model,
-              system_instruction:
-                'Bạn là chuyên gia OMR/OCR phiếu thi và giấy thi viết tay Việt Nam. Bỏ qua chữ thấm mực ngược từ mặt sau. Chỉ xuất JSON chuẩn theo schema.',
-              input: inputBlocks,
-              generation_config: { thinking_level: candidate.thinking },
-              response_format: {
-                type: 'text',
-                mime_type: 'application/json',
-                schema: getResponseSchema(),
-              },
-              stream: true,
-              store: false,
-            });
+        let accumulated = '';
+        let usage: { inputTokens?: number; outputTokens?: number } = {};
+        let lastTick = 0;
 
-            let accumulated = '';
-            let usage: { inputTokens?: number; outputTokens?: number } = {};
-            let lastTick = 0;
-
-            for await (const event of stream) {
-              if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
-                accumulated += event.delta.text;
-                const now = Date.now();
-                if (now - lastTick > 600) {
-                  lastTick = now;
-                  params.onProgress?.();
-                }
-              } else if (event.event_type === 'interaction.completed') {
-                usage = extractUsage(event.interaction);
-              }
+        for await (const event of stream) {
+          if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+            accumulated += event.delta.text;
+            const now = Date.now();
+            if (now - lastTick > 600) {
+              lastTick = now;
+              params.onProgress?.();
             }
-
-            const cleaned = cleanJsonText(accumulated);
-            if (!cleaned) throw new Error('EMPTY_MODEL_OUTPUT');
-            const parsed = sanitizeParsedResult(JSON.parse(cleaned) as Record<string, unknown>);
-            return { data: parsed, usage, provider: candidate.model };
-          })(),
-          new Promise<never>((_, reject) => setTimeout(() => reject(timeoutErr), 18_000)),
-        ]);
-        return result;
-      } catch (err) {
-        lastError = err;
-        console.warn(`[vercel api/grade-sheet] ${candidate.model} failed:`, err instanceof Error ? err.message : err);
-        const msg = String(err);
-        if (isRateLimitError(err) || msg.includes('DEADLINE_EXCEEDED') || msg.includes('EMPTY_MODEL_OUTPUT')) {
-          continue;
+          } else if (event.event_type === 'interaction.completed') {
+            usage = extractUsage(event.interaction);
+          }
         }
-        break;
+
+        const cleaned = cleanJsonText(accumulated);
+        if (!cleaned) throw new Error('EMPTY_MODEL_OUTPUT');
+        const parsed = sanitizeParsedResult(JSON.parse(cleaned) as Record<string, unknown>);
+        return { data: parsed, usage, provider: model };
+      })(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(timeoutErr), 20_000)),
+    ]);
+  };
+
+  const tryGroq = async () => {
+    params.onProgress?.();
+    const groqRes = await callOpenAiCompatibleVision({
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: process.env.GROQ_API_KEY!,
+      model: process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b',
+      prompt: params.prompt,
+      images: params.images,
+    });
+    return { ...groqRes, provider: 'groq' };
+  };
+
+  const tryOpenRouter = async () => {
+    params.onProgress?.();
+    const orRes = await callOpenAiCompatibleVision({
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      apiKey: process.env.OPENROUTER_API_KEY!,
+      model: process.env.OPENROUTER_VISION_MODEL || 'openrouter/free',
+      prompt: params.prompt,
+      images: params.images,
+      extraHeaders: { 'X-Title': 'ChamBai' },
+    });
+    return { ...orRes, provider: 'openrouter' };
+  };
+
+  const attempts: Array<{ id: string; run: () => Promise<{ data: Record<string, unknown>; usage: { inputTokens?: number; outputTokens?: number }; provider: string }> }> = [];
+  const pushIf = (id: string) => {
+    if (attempts.some((a) => a.id === id)) return;
+    if ((id === 'gemini-helium' || id === 'gemini-3.5-flash-lite') && hasGemini) {
+      attempts.push({ id, run: () => tryGeminiModel(id) });
+    } else if (id === 'groq' && hasGroq) {
+      attempts.push({ id, run: tryGroq });
+    } else if (id === 'openrouter' && hasOpenRouter) {
+      attempts.push({ id, run: tryOpenRouter });
+    }
+  };
+
+  if (preferred !== 'auto') pushIf(preferred);
+  pushIf('gemini-helium');
+  pushIf('gemini-3.5-flash-lite');
+  pushIf('groq');
+  pushIf('openrouter');
+
+  for (const attempt of attempts) {
+    try {
+      return await attempt.run();
+    } catch (err) {
+      lastError = err;
+      console.warn(`[vercel api/grade-sheet] ${attempt.id} failed:`, err instanceof Error ? err.message : err);
+      const msg = String(err);
+      if (
+        isRateLimitError(err) ||
+        msg.includes('DEADLINE_EXCEEDED') ||
+        msg.includes('EMPTY_MODEL_OUTPUT') ||
+        attempt.id === 'groq' ||
+        attempt.id === 'openrouter'
+      ) {
+        continue;
       }
-    }
-  }
-
-  if (process.env.GROQ_API_KEY) {
-    try {
-      params.onProgress?.();
-      const groqRes = await callOpenAiCompatibleVision({
-        url: 'https://api.groq.com/openai/v1/chat/completions',
-        apiKey: process.env.GROQ_API_KEY,
-        model: process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b',
-        prompt: params.prompt,
-        images: params.images,
-      });
-      return { ...groqRes, provider: 'groq' };
-    } catch (err) {
-      lastError = err;
-      console.warn('[vercel api/grade-sheet] groq fallback failed:', err instanceof Error ? err.message : err);
-    }
-  }
-
-  if (process.env.OPENROUTER_API_KEY) {
-    try {
-      params.onProgress?.();
-      const orRes = await callOpenAiCompatibleVision({
-        url: 'https://openrouter.ai/api/v1/chat/completions',
-        apiKey: process.env.OPENROUTER_API_KEY,
-        model: process.env.OPENROUTER_VISION_MODEL || 'openrouter/free',
-        prompt: params.prompt,
-        images: params.images,
-        extraHeaders: { 'X-Title': 'ChamBai' },
-      });
-      return { ...orRes, provider: 'openrouter' };
-    } catch (err) {
-      lastError = err;
-      console.warn('[vercel api/grade-sheet] openrouter fallback failed:', err instanceof Error ? err.message : err);
+      if (preferred === attempt.id) break;
     }
   }
 
@@ -529,6 +564,7 @@ export default async function handler(req: VercelReq, res: VercelRes) {
     }
 
     const prompt = buildAccurateMcqPrompt(body!, normalizedImages.length);
+    const preferredModel = normalizePreferredModel(body?.preferredModel);
     const wantsStream =
       Boolean(body?.stream) && typeof res.write === 'function' && typeof res.end === 'function';
 
@@ -552,11 +588,15 @@ export default async function handler(req: VercelReq, res: VercelRes) {
         const result = await runWithProviderFallback({
           images: normalizedImages,
           prompt,
+          preferredModel,
           onProgress: () => sendLine({ type: 'progress' }),
         });
         clearInterval(heartbeat);
         console.log(`[vercel api/grade-sheet] Graded via ${result.provider}`);
-        sendLine({ type: 'result', data: { ...result.data, usage: result.usage } });
+        sendLine({
+          type: 'result',
+          data: { ...result.data, usage: result.usage, provider: result.provider },
+        });
         res.end();
         return;
       } catch (err) {
@@ -577,9 +617,10 @@ export default async function handler(req: VercelReq, res: VercelRes) {
     const result = await runWithProviderFallback({
       images: normalizedImages,
       prompt,
+      preferredModel,
     });
     console.log(`[vercel api/grade-sheet] Graded via ${result.provider}`);
-    res.status(200).json({ ...result.data, usage: result.usage });
+    res.status(200).json({ ...result.data, usage: result.usage, provider: result.provider });
   } catch (fatal) {
     console.error('[vercel api/grade-sheet] Error:', fatal);
     const mapped = mapGeminiError(fatal);

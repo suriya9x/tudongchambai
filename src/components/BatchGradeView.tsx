@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Upload,
@@ -45,6 +45,62 @@ import { makeSafeId } from '../lib/firebase';
 const MAX_MULTI_PAGE_BASE64_BYTES = 2_600_000;
 
 type GradingEngine = 'local_ocr' | 'ai';
+type PreferredAiModel = 'auto' | 'gemini-helium' | 'gemini-3.5-flash-lite' | 'groq' | 'openrouter';
+
+interface ProviderOption {
+  id: PreferredAiModel;
+  label: string;
+  desc: string;
+  available: boolean;
+}
+
+const DEFAULT_AI_PROVIDERS: ProviderOption[] = [
+  {
+    id: 'auto',
+    label: 'Tự động (khuyên dùng)',
+    desc: 'Tự ưu tiên Gemini Helium, chuyển Flash Lite / dự phòng khi chạm hạn mức',
+    available: true,
+  },
+  {
+    id: 'gemini-helium',
+    label: 'Gemini Helium',
+    desc: 'Đọc chữ viết tay & giấy thi thấm mực chính xác nhất',
+    available: true,
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash Lite',
+    desc: 'Nhanh, có hạn mức miễn phí riêng với Helium',
+    available: true,
+  },
+  {
+    id: 'groq',
+    label: 'Groq Vision',
+    desc: 'Chưa cấu hình GROQ_API_KEY trên máy chủ',
+    available: false,
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter Free Vision',
+    desc: 'Chưa cấu hình OPENROUTER_API_KEY trên máy chủ',
+    available: false,
+  },
+];
+
+function getProviderDisplayLabel(provider?: string): string {
+  switch (provider) {
+    case 'gemini-helium':
+      return 'Gemini Helium';
+    case 'gemini-3.5-flash-lite':
+      return 'Gemini 3.5 Flash Lite';
+    case 'groq':
+      return 'Groq Vision';
+    case 'openrouter':
+      return 'OpenRouter Free Vision';
+    default:
+      return provider || '';
+  }
+}
 
 const OCR_FILTER_META: Record<OcrFilterMode, { label: string; desc: string }> = {
   blue_ink: {
@@ -302,13 +358,76 @@ export function BatchGradeView({
   const cancelRef = useRef(false);
 
   const [mode, setMode] = useState<GradeMode>('batch');
-  const [engine, setEngine] = useState<GradingEngine>('local_ocr');
+  const [engine, setEngine] = useState<GradingEngine>(() => {
+    try {
+      const saved = window.localStorage.getItem('chambai_engine');
+      if (saved === 'local_ocr' || saved === 'ai') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'ai';
+  });
+  const [aiModel, setAiModel] = useState<PreferredAiModel>(() => {
+    try {
+      const saved = window.localStorage.getItem('chambai_ai_model');
+      if (
+        saved === 'auto' ||
+        saved === 'gemini-helium' ||
+        saved === 'gemini-3.5-flash-lite' ||
+        saved === 'groq' ||
+        saved === 'openrouter'
+      ) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'auto';
+  });
+  const [providerOptions, setProviderOptions] = useState<ProviderOption[]>(DEFAULT_AI_PROVIDERS);
   const [ocrFilter, setOcrFilter] = useState<OcrFilterMode>('blue_ink');
   const [blueSensitivity, setBlueSensitivity] = useState(18);
   const [preset, setPreset] = useState<CompressionPreset>('balanced');
   const [concurrency, setConcurrency] = useState(1);
   const [defaultExamCode, setDefaultExamCode] = useState('');
   const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('chambai_engine', engine);
+    } catch {
+      // ignore storage errors
+    }
+  }, [engine]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('chambai_ai_model', aiModel);
+    } catch {
+      // ignore storage errors
+    }
+  }, [aiModel]);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/providers')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (!active || !json || !Array.isArray(json.providers)) return;
+        const list = json.providers as ProviderOption[];
+        setProviderOptions(list);
+        setAiModel((curr) => {
+          const found = list.find((p) => p.id === curr);
+          return found && found.available ? curr : 'auto';
+        });
+      })
+      .catch(() => {
+        // Keep safe defaults
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Batch queue (1 image = 1 student)
   const [queue, setQueue] = useState<BatchQueueItem[]>([]);
@@ -327,6 +446,7 @@ export function BatchGradeView({
     durationMs: number;
     pages: number;
     engineUsed: GradingEngine;
+    providerUsed?: string;
   } | null>(null);
   const [singleOcrPreview, setSingleOcrPreview] = useState<{
     filteredUrl: string;
@@ -485,6 +605,7 @@ export function BatchGradeView({
           tfCount: activeExam.tfCount,
           saCount: activeExam.saCount,
           examCodes: activeExam.examCodes,
+          preferredModel: aiModel,
         };
 
         setSingleProgressText(
@@ -606,6 +727,7 @@ export function BatchGradeView({
         durationMs: Math.round(performance.now() - t0),
         pages: readyPages.length,
         engineUsed: engine,
+        providerUsed: aiData.provider,
       });
       setSingleOcrPreview(ocrPreview);
       setSingleQuickAnswers({ ...studentAnswers });
@@ -782,6 +904,7 @@ export function BatchGradeView({
             tfCount: activeExam.tfCount,
             saCount: activeExam.saCount,
             examCodes: activeExam.examCodes,
+            preferredModel: aiModel,
           },
           {
             timeoutMs: 38_000,
@@ -1185,26 +1308,50 @@ export function BatchGradeView({
           )}
         </div>
       ) : (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg overflow-x-auto no-scrollbar">
-            {(['fast', 'balanced', 'high'] as CompressionPreset[]).map((p) => {
-              const meta = getPresetMeta(p);
-              const active = preset === p;
-              return (
-                <button
-                  key={p}
-                  type="button"
-                  onClick={() => setPreset(p)}
-                  className={`px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 min-h-[36px] cursor-pointer ${
-                    active ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  {meta.label}
-                </button>
-              );
-            })}
+        <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start">
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-slate-700">Model AI đọc bài</span>
+              <select
+                value={aiModel}
+                onChange={(e) => setAiModel(e.target.value as PreferredAiModel)}
+                className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-lg bg-white min-h-[44px]"
+              >
+                {providerOptions.map((opt) => (
+                  <option key={opt.id} value={opt.id} disabled={!opt.available}>
+                    {opt.label}
+                    {!opt.available ? ' (chưa cấu hình)' : ''}
+                  </option>
+                ))}
+              </select>
+              <p className="text-xs text-slate-500">
+                {providerOptions.find((o) => o.id === aiModel)?.desc || ''}
+              </p>
+            </label>
+
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium text-slate-700 block">Chất lượng ảnh gửi AI</span>
+              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto no-scrollbar">
+                {(['fast', 'balanced', 'high'] as CompressionPreset[]).map((p) => {
+                  const meta = getPresetMeta(p);
+                  const active = preset === p;
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => setPreset(p)}
+                      className={`px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 min-h-[36px] cursor-pointer ${
+                        active ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {meta.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-xs text-slate-500">{presetMeta.desc}</p>
+            </div>
           </div>
-          <p className="text-xs text-slate-600">{presetMeta.desc}</p>
         </div>
       )}
 
@@ -1407,6 +1554,9 @@ export function BatchGradeView({
                     <span>
                       Đã lưu kết quả lớp {activeClass.name} ({singleResult.pages} trang ·{' '}
                       {(singleResult.durationMs / 1000).toFixed(1)}s
+                      {singleResult.providerUsed
+                        ? ` · ${getProviderDisplayLabel(singleResult.providerUsed)}`
+                        : ''}
                       {singleResult.tokens > 0 ? ` · ${singleResult.tokens.toLocaleString('vi-VN')} token` : ''})
                     </span>
                   </div>
