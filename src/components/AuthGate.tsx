@@ -47,7 +47,7 @@ export function AuthGate() {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-stretch">
           <div className="lg:col-span-6 flex flex-col justify-center space-y-6">
             <h1 className="text-3xl sm:text-4xl lg:text-5xl font-bold tracking-tight text-slate-900 leading-[1.15] text-balance">
-              Chấm bài trắc nghiệm và tự luận từ ảnh chụp nhanh gọn
+              Chấm nhanh trắc nghiệm từ ảnh chụp, tự nhập điểm tự luận và xuất Excel tổng hợp
             </h1>
             <p className="text-base text-slate-600 leading-relaxed max-w-xl">
               Nạp đáp án sẵn từ Excel, chụp ảnh bài làm ngay trên điện thoại hoặc tải lên hàng loạt 50 bài mỗi lớp. Hệ thống tự động nén ảnh, đọc đáp án tiết kiệm token, so sánh tức thì và xuất báo cáo tổng hợp câu sai ra Excel.

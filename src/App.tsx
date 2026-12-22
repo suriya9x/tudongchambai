@@ -370,6 +370,7 @@ function MainApp() {
             onSelectClass={setSelectedClassId}
             onSelectExam={setSelectedExamId}
             onSaveResult={handleSaveNewResult}
+            onUpdateResult={handleUpdateResult}
             onGoToSetup={setActiveTab}
             onOpenResults={() => setActiveTab('results')}
           />

@@ -129,8 +129,26 @@ export function ResultsView({
     setEditCode(r.studentCode);
     setEditExamCode(r.examCode);
     setEditAnswers({ ...r.studentAnswers });
-    setEditEssay(r.essayFeedback.map((e) => ({ ...e })));
-    setEditEssayScoreInputs(r.essayFeedback.map((e) => String(e.score)));
+
+    const exam = exams.find((e) => e.id === r.examId);
+    const version =
+      exam?.versions[r.examCode] || (exam ? Object.values(exam.versions)[0] : undefined);
+
+    const initializedEssay: EssayFeedbackItem[] =
+      r.essayFeedback.length > 0
+        ? r.essayFeedback.map((e) => ({ ...e }))
+        : version
+          ? version.essayItems.map((it) => ({
+              q: it.q,
+              score: 0,
+              maxPoints: it.maxPoints,
+              studentSummary: '',
+              note: '',
+            }))
+          : [];
+
+    setEditEssay(initializedEssay);
+    setEditEssayScoreInputs(initializedEssay.map((e) => String(e.score)));
     setEditNote(r.reviewNote);
     setEditError('');
   }
@@ -597,6 +615,51 @@ export function ResultsView({
                 </label>
               </div>
 
+              {editEssay.length > 0 && (
+                <div className="space-y-2">
+                  <h3 className="text-xs font-semibold text-teal-800">
+                    Điểm tự luận (giáo viên tự nhập)
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {editEssay.map((es, idx) => (
+                      <div key={es.q} className="border border-slate-200 bg-slate-50/60 rounded-lg p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-mono font-semibold text-teal-800">{es.q}</span>
+                          <label className="inline-flex items-center gap-1.5 text-xs">
+                            <span>Điểm</span>
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              value={editEssayScoreInputs[idx] ?? String(es.score)}
+                              onChange={(e) => {
+                                const rawVal = e.target.value;
+                                if (!/^[0-9.,]*$/.test(rawVal)) return;
+                                setEditEssayScoreInputs((prev) =>
+                                  prev.map((val, i) => (i === idx ? rawVal : val))
+                                );
+                              }}
+                              className="w-16 text-right font-mono px-2 py-1 bg-white border border-slate-300 rounded tabular-nums"
+                            />
+                            <span className="text-slate-500">/{es.maxPoints}</span>
+                          </label>
+                        </div>
+                        <input
+                          type="text"
+                          value={es.note}
+                          onChange={(e) =>
+                            setEditEssay((prev) =>
+                              prev.map((it, i) => (i === idx ? { ...it, note: e.target.value } : it))
+                            )
+                          }
+                          placeholder="Ghi chú tự luận (tùy chọn)"
+                          className="w-full text-xs px-2.5 py-1.5 bg-white border border-slate-200 rounded"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {editingVersion && editingVersion.mcqItems.length > 0 && (
                 <div className="space-y-2">
                   <h3 className="text-xs font-semibold text-slate-700">
@@ -632,50 +695,6 @@ export function ResultsView({
                       );
                     })}
                   </div>
-                </div>
-              )}
-
-              {editEssay.length > 0 && (
-                <div className="space-y-2">
-                  <h3 className="text-xs font-semibold text-slate-700">Điểm & nhận xét tự luận</h3>
-                  {editEssay.map((es, idx) => (
-                    <div key={es.q} className="border border-slate-200 rounded-lg p-3 space-y-2">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-mono font-semibold text-teal-800">{es.q}</span>
-                        <label className="inline-flex items-center gap-1.5 text-xs">
-                          <span>Điểm</span>
-                          <input
-                            type="text"
-                            inputMode="decimal"
-                            value={editEssayScoreInputs[idx] ?? String(es.score)}
-                            onChange={(e) => {
-                              const rawVal = e.target.value;
-                              if (!/^[0-9.,]*$/.test(rawVal)) return;
-                              setEditEssayScoreInputs((prev) =>
-                                prev.map((val, i) => (i === idx ? rawVal : val))
-                              );
-                            }}
-                            className="w-16 text-right font-mono px-2 py-1 border border-slate-300 rounded tabular-nums"
-                          />
-                          <span className="text-slate-500">/{es.maxPoints}</span>
-                        </label>
-                      </div>
-                      {es.studentSummary && (
-                        <p className="text-xs text-slate-600">Bài làm: {es.studentSummary}</p>
-                      )}
-                      <input
-                        type="text"
-                        value={es.note}
-                        onChange={(e) =>
-                          setEditEssay((prev) =>
-                            prev.map((it, i) => (i === idx ? { ...it, note: e.target.value } : it))
-                          )
-                        }
-                        placeholder="Ghi chú chấm tự luận"
-                        className="w-full text-xs px-2.5 py-1.5 border border-slate-200 rounded"
-                      />
-                    </div>
-                  ))}
                 </div>
               )}
 

@@ -15,14 +15,6 @@ interface VercelRes {
   writableEnded?: boolean;
 }
 
-interface EssayRubricInput {
-  q: string;
-  prompt: string;
-  modelAnswer: string;
-  maxPoints: number;
-  rubric?: string;
-}
-
 interface GradeSheetImageInput {
   base64: string;
   mimeType: string;
@@ -36,25 +28,29 @@ interface GradeSheetBody {
   tfCount?: number;
   saCount?: number;
   examCodes?: string[];
-  essayRubric?: EssayRubricInput[];
   pageIndex?: number;
   pageTotal?: number;
   stream?: boolean;
 }
 
+interface CompactAiPayload {
+  n?: string;
+  id?: string;
+  c?: string;
+  m?: string;
+  t?: string[];
+  s?: string[];
+  u?: string[];
+}
+
 const ALLOWED_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
 const MAX_PAGES = 8;
 
-function buildCompactPrompt(
-  body: GradeSheetBody,
-  pageCount: number
-): { prompt: string; hasEssay: boolean } {
+function buildMcqOnlyPrompt(body: GradeSheetBody, pageCount: number): string {
   const mcqCount = Math.min(Math.max(Number(body.mcqCount) || 0, 0), 100);
   const tfCount = Math.min(Math.max(Number(body.tfCount) || 0, 0), 40);
   const saCount = Math.min(Math.max(Number(body.saCount) || 0, 0), 40);
   const codes = Array.isArray(body.examCodes) ? body.examCodes.slice(0, 12).map(String) : [];
-  const essays = Array.isArray(body.essayRubric) ? body.essayRubric.slice(0, 20) : [];
-  const hasEssay = essays.length > 0;
   const isSingleOfMany =
     pageCount === 1 &&
     typeof body.pageIndex === 'number' &&
@@ -63,119 +59,106 @@ function buildCompactPrompt(
 
   const lines: string[] = [
     pageCount > 1
-      ? `${pageCount} ảnh sau là các trang của CÙNG 1 HỌC SINH. Đọc gộp toàn bộ, trả JSON ngắn gọn đúng schema.`
+      ? `${pageCount} ảnh là các trang của 1 HS. CHỈ đọc thông tin & TRẮC NGHIỆM (bỏ qua tự luận).`
       : isSingleOfMany
-        ? `Đây là TRANG ${(body.pageIndex ?? 0) + 1}/${body.pageTotal} của 1 học sinh. Chỉ ghi những câu/phần CÓ XUẤT HIỆN trên trang này (phần không có trên trang để rỗng/bỏ qua).`
-        : 'Đọc ảnh bài làm học sinh, trả JSON ngắn gọn đúng schema.',
-    '1. Họ tên (studentName), SBD (studentCode), mã đề (examCode). Không thấy để "".',
+        ? `Trang ${(body.pageIndex ?? 0) + 1}/${body.pageTotal} của 1 HS. CHỈ đọc thông tin & câu TRẮC NGHIỆM có trên trang này (bỏ qua tự luận).`
+        : 'CHỈ đọc thông tin HS & TRẮC NGHIỆM trên ảnh (bỏ qua phần tự luận).',
+    'n=họ tên, id=SBD, c=mã đề (không thấy để "").',
   ];
 
   if (codes.length > 0) {
-    lines.push(`Mã đề hợp lệ: ${codes.join(', ')}.`);
+    lines.push(`Mã đề hợp lệ: ${codes.join(',')}.`);
   }
   if (mcqCount > 0) {
     lines.push(
-      `2. TN (1..${mcqCount}): chỉ ghi A/B/C/D. Trống=""; tô>=2="?"; mờ thêm vào uncertain.`
+      `m=chuỗi đúng ${mcqCount} ký tự liền cho câu 1..${mcqCount} (A/B/C/D; "-"=trống/không có trên trang; "?"=tô>=2 ô).`
     );
+  } else {
+    lines.push('m=""');
   }
   if (tfCount > 0) {
-    lines.push(`3. Đúng/Sai (1..${tfCount}): 4 ký tự liền (VD "DSDS", D/S/-/ ?).`);
+    lines.push(
+      `t=mảng ${tfCount} phần tử cho Đúng/Sai 1..${tfCount}, mỗi phần tử 4 ký tự liền (D/S/-/ ?, VD "DSDS").`
+    );
+  } else {
+    lines.push('t=[]');
   }
   if (saCount > 0) {
-    lines.push(`4. Trả lời ngắn (1..${saCount}): số/chuỗi ngắn gọn (dùng dấu chấm ".").`);
-  }
-
-  if (hasEssay) {
-    lines.push('5. Tự luận: đối chiếu thang điểm, chấm công tâm, ghi chú <= 15 từ:');
-    for (const item of essays) {
-      const rubricTxt = item.rubric ? ` | Thang:${item.rubric.slice(0, 120)}` : '';
-      lines.push(
-        `- ${item.q} (${item.maxPoints}đ): YC="${String(item.prompt || '').slice(0, 120)}" | ĐA="${String(item.modelAnswer || '').slice(0, 180)}"${rubricTxt}`
-      );
-    }
-    if (isSingleOfMany) {
-      lines.push('Nếu trang này không có lời giải câu tự luận nào thì bỏ qua câu đó.');
-    }
+    lines.push(
+      `s=mảng ${saCount} chuỗi ngắn cho Trả lời ngắn 1..${saCount} (dùng "." cho thập phân; trống="").`
+    );
   } else {
-    lines.push('Không có tự luận: essay=[].');
+    lines.push('s=[]');
   }
+  lines.push('u=mã câu mờ/nghi ngờ (VD ["M4","T2"], rõ hết=[]).');
 
-  lines.push('Ghi mã câu mờ vào uncertain (VD ["M4","TL1"]). Ngắn gọn tối đa.');
-
-  return { prompt: lines.join('\n'), hasEssay };
+  return lines.join('\n');
 }
 
-function getResponseSchema() {
+function getCompactSchema() {
   return {
     type: 'object',
     properties: {
-      studentName: { type: 'string' },
-      studentCode: { type: 'string' },
-      examCode: { type: 'string' },
-      mcq: {
-        type: 'array',
-        items: {
-          type: 'object',
-          properties: {
-            q: { type: 'integer' },
-            a: { type: 'string' },
-          },
-          required: ['q', 'a'],
-        },
-      },
-      tf: {
-        type: 'array',
-        items: {
-          type: 'object',
-          properties: {
-            q: { type: 'integer' },
-            a: { type: 'string' },
-          },
-          required: ['q', 'a'],
-        },
-      },
-      sa: {
-        type: 'array',
-        items: {
-          type: 'object',
-          properties: {
-            q: { type: 'integer' },
-            a: { type: 'string' },
-          },
-          required: ['q', 'a'],
-        },
-      },
-      essay: {
-        type: 'array',
-        items: {
-          type: 'object',
-          properties: {
-            q: { type: 'string' },
-            score: { type: 'number' },
-            maxPoints: { type: 'number' },
-            studentSummary: { type: 'string' },
-            note: { type: 'string' },
-          },
-          required: ['q', 'score', 'maxPoints', 'studentSummary', 'note'],
-        },
-      },
-      uncertain: {
-        type: 'array',
-        items: { type: 'string' },
-      },
-      confidenceNote: { type: 'string' },
+      n: { type: 'string' },
+      id: { type: 'string' },
+      c: { type: 'string' },
+      m: { type: 'string' },
+      t: { type: 'array', items: { type: 'string' } },
+      s: { type: 'array', items: { type: 'string' } },
+      u: { type: 'array', items: { type: 'string' } },
     },
-    required: [
-      'studentName',
-      'studentCode',
-      'examCode',
-      'mcq',
-      'tf',
-      'sa',
-      'essay',
-      'uncertain',
-      'confidenceNote',
-    ],
+    required: ['n', 'id', 'c', 'm', 't', 's', 'u'],
+  };
+}
+
+function expandCompactPayload(
+  compact: CompactAiPayload,
+  body: GradeSheetBody
+): Record<string, unknown> {
+  const mcqCount = Math.min(Math.max(Number(body.mcqCount) || 0, 0), 100);
+  const tfCount = Math.min(Math.max(Number(body.tfCount) || 0, 0), 40);
+  const saCount = Math.min(Math.max(Number(body.saCount) || 0, 0), 40);
+
+  const rawMcq = String(compact.m || '')
+    .toUpperCase()
+    .replace(/\s+/g, '');
+  const mcq: Array<{ q: number; a: string }> = [];
+  for (let i = 0; i < Math.max(mcqCount, rawMcq.length) && i < 100; i++) {
+    const ch = rawMcq[i] || '';
+    if (!ch || ch === '-') {
+      mcq.push({ q: i + 1, a: '' });
+    } else if (/[ABCD?]/.test(ch)) {
+      mcq.push({ q: i + 1, a: ch });
+    } else {
+      mcq.push({ q: i + 1, a: '' });
+    }
+  }
+
+  const tfArr = Array.isArray(compact.t) ? compact.t : [];
+  const tf: Array<{ q: number; a: string }> = [];
+  for (let i = 0; i < Math.max(tfCount, tfArr.length) && i < 40; i++) {
+    const raw = String(tfArr[i] || '').trim().toUpperCase();
+    tf.push({ q: i + 1, a: raw || '----' });
+  }
+
+  const saArr = Array.isArray(compact.s) ? compact.s : [];
+  const sa: Array<{ q: number; a: string }> = [];
+  for (let i = 0; i < Math.max(saCount, saArr.length) && i < 40; i++) {
+    sa.push({ q: i + 1, a: String(saArr[i] || '').trim() });
+  }
+
+  return {
+    studentName: String(compact.n || '').trim(),
+    studentCode: String(compact.id || '').trim(),
+    examCode: String(compact.c || '').trim(),
+    mcq,
+    tf,
+    sa,
+    essay: [],
+    uncertain: Array.isArray(compact.u)
+      ? compact.u.map((x) => String(x || '').trim()).filter(Boolean)
+      : [],
+    confidenceNote: '',
   };
 }
 
@@ -305,15 +288,16 @@ export default async function handler(req: VercelReq, res: VercelRes) {
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
 
-    const { prompt } = buildCompactPrompt(body!, normalizedImages.length);
-    const wantsStream = Boolean(body?.stream) && typeof res.write === 'function' && typeof res.end === 'function';
+    const prompt = buildMcqOnlyPrompt(body!, normalizedImages.length);
+    const wantsStream =
+      Boolean(body?.stream) && typeof res.write === 'function' && typeof res.end === 'function';
 
     const inputBlocks: Array<
       { type: 'image'; mime_type: string; data: string } | { type: 'text'; text: string }
     > = [];
     normalizedImages.forEach((img, idx) => {
       if (normalizedImages.length > 1) {
-        inputBlocks.push({ type: 'text', text: `[Trang ${idx + 1}/${normalizedImages.length}]` });
+        inputBlocks.push({ type: 'text', text: `[T${idx + 1}]` });
       }
       inputBlocks.push({
         type: 'image',
@@ -324,9 +308,9 @@ export default async function handler(req: VercelReq, res: VercelRes) {
     inputBlocks.push({ type: 'text', text: prompt });
 
     const commonConfig = {
-      model: 'gemini-helium' as const,
+      model: 'gemini-3.5-flash-lite' as const,
       system_instruction:
-        'Bộ đọc OMR/OCR phiếu thi học sinh Việt Nam. Chỉ xuất JSON chuẩn theo schema, cực kỳ ngắn gọn.',
+        'OMR phiếu thi Việt Nam. Bỏ qua tự luận. Chỉ xuất JSON cực ngắn theo schema.',
       input: inputBlocks,
       generation_config: {
         thinking_level: 'minimal' as const,
@@ -334,7 +318,7 @@ export default async function handler(req: VercelReq, res: VercelRes) {
       response_format: {
         type: 'text' as const,
         mime_type: 'application/json' as const,
-        schema: getResponseSchema(),
+        schema: getCompactSchema(),
       },
       store: false,
     };
@@ -371,7 +355,7 @@ export default async function handler(req: VercelReq, res: VercelRes) {
           if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
             accumulated += event.delta.text;
             const now = Date.now();
-            if (now - lastTick > 700) {
+            if (now - lastTick > 500) {
               lastTick = now;
               sendLine({ type: 'progress', chars: accumulated.length });
             }
@@ -385,8 +369,9 @@ export default async function handler(req: VercelReq, res: VercelRes) {
         if (!cleaned) {
           throw new Error('EMPTY_MODEL_OUTPUT');
         }
-        const parsed = JSON.parse(cleaned);
-        sendLine({ type: 'result', data: { ...parsed, usage } });
+        const compact = JSON.parse(cleaned) as CompactAiPayload;
+        const expanded = expandCompactPayload(compact, body!);
+        sendLine({ type: 'result', data: { ...expanded, usage } });
         res.end();
         return;
       } catch (err) {
@@ -404,11 +389,12 @@ export default async function handler(req: VercelReq, res: VercelRes) {
     if (!rawText) {
       throw new Error('EMPTY_MODEL_OUTPUT');
     }
-    const parsed = JSON.parse(cleanJsonText(rawText));
+    const compact = JSON.parse(cleanJsonText(rawText)) as CompactAiPayload;
+    const expanded = expandCompactPayload(compact, body!);
     const usage = extractUsage(interaction);
 
     res.status(200).json({
-      ...parsed,
+      ...expanded,
       usage,
     });
   } catch (fatal) {

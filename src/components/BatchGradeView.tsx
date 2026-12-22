@@ -199,6 +199,7 @@ interface BatchGradeViewProps {
   onSelectClass: (classId: string) => void;
   onSelectExam: (examId: string) => void;
   onSaveResult: (result: Omit<GradingResultData, 'createdAt' | 'updatedAt'>) => Promise<void>;
+  onUpdateResult: (updated: Omit<GradingResultData, 'createdAt' | 'updatedAt'>) => Promise<void>;
   onGoToSetup: (target: 'overview' | 'keys') => void;
   onOpenResults: () => void;
 }
@@ -214,6 +215,7 @@ export function BatchGradeView({
   onSelectClass,
   onSelectExam,
   onSaveResult,
+  onUpdateResult,
   onGoToSetup,
   onOpenResults,
 }: BatchGradeViewProps) {
@@ -222,8 +224,8 @@ export function BatchGradeView({
   const cancelRef = useRef(false);
 
   const [mode, setMode] = useState<GradeMode>('batch');
-  const [preset, setPreset] = useState<CompressionPreset>('balanced');
-  const [concurrency, setConcurrency] = useState(3);
+  const [preset, setPreset] = useState<CompressionPreset>('fast');
+  const [concurrency, setConcurrency] = useState(4);
   const [defaultExamCode, setDefaultExamCode] = useState('');
   const [dragging, setDragging] = useState(false);
 
@@ -244,6 +246,9 @@ export function BatchGradeView({
     durationMs: number;
     pages: number;
   } | null>(null);
+  const [singleEssayInputs, setSingleEssayInputs] = useState<string[]>([]);
+  const [savingSingleEssay, setSavingSingleEssay] = useState(false);
+  const [singleEssayStatus, setSingleEssayStatus] = useState('');
 
   const activeClass = classes.find((c) => c.id === selectedClassId) || classes[0] || null;
   const activeExam = exams.find((e) => e.id === selectedExamId) || exams[0] || null;
@@ -361,7 +366,6 @@ export function BatchGradeView({
         tfCount: activeExam.tfCount,
         saCount: activeExam.saCount,
         examCodes: activeExam.examCodes,
-        essayRubric: refVersion?.essayItems || [],
       };
 
       setSingleProgressText(
@@ -452,7 +456,7 @@ export function BatchGradeView({
         studentCode: manualCode.trim() || aiData.studentCode || '',
         examCode: matchedVersion.examCode,
         studentAnswers,
-        essayFeedback: aiData.essay || [],
+        essayFeedback: [],
         uncertain: aiData.uncertain || [],
         confidenceNote: mergedNote,
       });
@@ -467,11 +471,61 @@ export function BatchGradeView({
         durationMs: Math.round(performance.now() - t0),
         pages: readyPages.length,
       });
+      setSingleEssayInputs((evaluated.essayFeedback || []).map((e) => (e.score ? String(e.score) : '')));
+      setSingleEssayStatus('');
     } catch (err) {
       setSingleError(err instanceof Error ? err.message : 'Không thể chấm bài học sinh này.');
     } finally {
       setSingleBusy(false);
       setSingleProgressText('');
+    }
+  }
+
+  async function handleSaveSingleEssay() {
+    if (!singleResult || savingSingleEssay) return;
+    const target = singleResult.result;
+    const exam = exams.find((e) => e.id === target.examId);
+    const version =
+      exam?.versions[target.examCode] || (exam ? Object.values(exam.versions)[0] : undefined);
+    if (!exam || !version) return;
+
+    const updatedEssay = target.essayFeedback.map((ef, idx) => {
+      const raw = (singleEssayInputs[idx] ?? '').trim().replace(',', '.');
+      const parsed = raw === '' ? 0 : Number(raw);
+      const clamped = Number.isFinite(parsed)
+        ? Math.max(0, Math.min(ef.maxPoints, Math.round(parsed * 100) / 100))
+        : 0;
+      return { ...ef, score: clamped };
+    });
+
+    setSavingSingleEssay(true);
+    setSingleEssayStatus('');
+    try {
+      const recalculated = evaluateStudentSheet({
+        id: target.id,
+        ownerId,
+        classId: target.classId,
+        examId: target.examId,
+        maxScore: exam.maxScore,
+        version,
+        studentName: target.studentName,
+        studentCode: target.studentCode,
+        examCode: version.examCode,
+        studentAnswers: target.studentAnswers,
+        essayFeedback: updatedEssay,
+        uncertain: [],
+        confidenceNote: target.reviewNote,
+      });
+      await onUpdateResult({ ...recalculated, needsReview: target.needsReview });
+      setSingleResult((prev) =>
+        prev ? { ...prev, result: { ...recalculated, needsReview: target.needsReview } as GradingResultData } : null
+      );
+      setSingleEssayInputs(recalculated.essayFeedback.map((e) => String(e.score)));
+      setSingleEssayStatus('saved');
+    } catch (err) {
+      setSingleEssayStatus(err instanceof Error ? err.message : 'Lỗi lưu điểm tự luận.');
+    } finally {
+      setSavingSingleEssay(false);
     }
   }
 
@@ -482,6 +536,8 @@ export function BatchGradeView({
     setManualCode('');
     setSingleError('');
     setSingleResult(null);
+    setSingleEssayInputs([]);
+    setSingleEssayStatus('');
   }
 
   function moveSinglePage(index: number, delta: -1 | 1) {
@@ -523,9 +579,8 @@ export function BatchGradeView({
           tfCount: activeExam.tfCount,
           saCount: activeExam.saCount,
           examCodes: activeExam.examCodes,
-          essayRubric: refVersion?.essayItems || [],
         },
-        { timeoutMs: 38_000 }
+        { timeoutMs: 32_000 }
       );
       if (!parsedRes.ok || !parsedRes.data) {
         throw new Error(parsedRes.error || 'Lỗi máy chủ khi đọc phiếu.');
@@ -554,7 +609,7 @@ export function BatchGradeView({
         studentCode: aiData.studentCode || '',
         examCode: matchedVersion.examCode,
         studentAnswers,
-        essayFeedback: aiData.essay || [],
+        essayFeedback: [],
         uncertain: aiData.uncertain || [],
         confidenceNote: aiData.confidenceNote || '',
       });
@@ -686,9 +741,9 @@ export function BatchGradeView({
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">Chụp & Chấm bài</h1>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900">Chụp & Chấm trắc nghiệm</h1>
           <p className="text-sm text-slate-600 mt-1">
-            Chọn chế độ chấm hàng loạt (1 ảnh/HS) hoặc gộp nhiều trang ảnh cho 1 học sinh
+            AI chỉ đọc thông tin & đáp án trắc nghiệm siêu tốc — điểm tự luận do giáo viên tự nhập
           </p>
         </div>
 
@@ -774,7 +829,7 @@ export function BatchGradeView({
             <input
               type="range"
               min={1}
-              max={5}
+              max={6}
               value={concurrency}
               onChange={(e) => setConcurrency(Number(e.target.value))}
               className="w-full accent-teal-700 mt-2.5"
@@ -892,8 +947,8 @@ export function BatchGradeView({
           </div>
           <p className="text-xs text-slate-500">
             {mode === 'single'
-              ? 'Tất cả ảnh bạn thêm ở đây sẽ được đọc gộp thành 1 bài làm duy nhất của cùng 1 học sinh (ví dụ: Trang 1 trắc nghiệm, Trang 2–3 tự luận).'
-              : 'Mỗi ảnh tương ứng 1 học sinh riêng biệt. Ảnh được tự động nén trước khi gửi.'}
+              ? 'Gộp nhiều trang ảnh phần trắc nghiệm của 1 học sinh (không cần chụp trang tự luận để chấm nhanh hơn).'
+              : 'Mỗi ảnh là 1 phiếu trắc nghiệm học sinh. Ảnh tự động chuyển đen trắng 960px để đọc siêu nhanh & tốn ít token nhất.'}
           </p>
         </div>
 
@@ -1082,24 +1137,58 @@ export function BatchGradeView({
               </div>
 
               {singleResult.result.essayFeedback.length > 0 && (
-                <div className="space-y-2 pt-2">
-                  <p className="text-xs font-semibold text-slate-700">Nhận xét tự luận</p>
-                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
-                    {singleResult.result.essayFeedback.map((ef) => (
-                      <div key={ef.q} className="p-3 text-xs space-y-1">
-                        <div className="flex items-center justify-between">
-                          <span className="font-mono font-semibold text-teal-800">{ef.q}</span>
-                          <span className="font-mono font-bold text-slate-900 tabular-nums">
-                            {ef.score}/{ef.maxPoints}đ
-                          </span>
+                <div className="space-y-2.5 pt-3 border-t border-slate-200">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-slate-800">
+                      Nhập điểm tự luận thủ công
+                    </p>
+                    {singleEssayStatus === 'saved' && (
+                      <span className="text-xs text-emerald-700 font-medium">
+                        Đã cập nhật điểm tổng!
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {singleResult.result.essayFeedback.map((ef, idx) => (
+                      <label
+                        key={ef.q}
+                        className="flex items-center justify-between gap-3 px-3 py-2 border border-slate-200 rounded-lg bg-slate-50/70"
+                      >
+                        <span className="text-xs font-mono font-semibold text-teal-800">{ef.q}</span>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            placeholder="0"
+                            value={singleEssayInputs[idx] ?? ''}
+                            onChange={(e) => {
+                              const rawVal = e.target.value;
+                              if (!/^[0-9.,]*$/.test(rawVal)) return;
+                              setSingleEssayStatus('');
+                              setSingleEssayInputs((prev) => {
+                                const next = [...prev];
+                                next[idx] = rawVal;
+                                return next;
+                              });
+                            }}
+                            className="w-20 text-right font-mono text-sm px-2.5 py-1.5 bg-white border border-slate-300 rounded-md tabular-nums"
+                          />
+                          <span className="text-xs text-slate-500 font-mono">/{ef.maxPoints}đ</span>
                         </div>
-                        {ef.studentSummary && (
-                          <p className="text-slate-600">Bài làm: {ef.studentSummary}</p>
-                        )}
-                        {ef.note && <p className="text-slate-800">{ef.note}</p>}
-                      </div>
+                      </label>
                     ))}
                   </div>
+                  {singleEssayStatus && singleEssayStatus !== 'saved' && (
+                    <p className="text-xs text-rose-700">{singleEssayStatus}</p>
+                  )}
+                  <button
+                    type="button"
+                    disabled={savingSingleEssay}
+                    onClick={handleSaveSingleEssay}
+                    className="inline-flex items-center justify-center px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-60 min-h-[40px] cursor-pointer"
+                  >
+                    {savingSingleEssay ? 'Đang lưu...' : 'Lưu điểm tự luận'}
+                  </button>
                 </div>
               )}
 

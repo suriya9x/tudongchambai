@@ -15,25 +15,25 @@ const PRESET_CONFIG: Record<
   { maxDim: number; quality: number; grayscale: boolean; label: string; desc: string }
 > = {
   fast: {
-    maxDim: 1024,
-    quality: 0.68,
+    maxDim: 960,
+    quality: 0.64,
     grayscale: true,
     label: 'Siêu nhanh',
-    desc: '1024px · Đen trắng tương phản · ~60-110 KB · Ít token nhất',
+    desc: '960px · Đen trắng tương phản · ~40-80 KB · Tối ưu tốc độ & ít token nhất',
   },
   balanced: {
-    maxDim: 1280,
-    quality: 0.76,
+    maxDim: 1200,
+    quality: 0.72,
     grayscale: false,
     label: 'Cân bằng',
-    desc: '1280px · Rõ nét · ~90-180 KB · Phù hợp cả trắc nghiệm & tự luận',
+    desc: '1200px · Rõ nét · ~75-140 KB · Khi ảnh phiếu mờ hoặc nét bút nhạt',
   },
   high: {
-    maxDim: 1600,
-    quality: 0.84,
+    maxDim: 1480,
+    quality: 0.8,
     grayscale: false,
-    label: 'Chữ viết tay',
-    desc: '1600px · Nét cao · ~180-320 KB · Tối ưu bài tự luận dài',
+    label: 'Độ nét cao',
+    desc: '1480px · Nét cao · ~140-260 KB · Khi phiếu chụp xa hoặc chữ số nhỏ',
   },
 };
 
