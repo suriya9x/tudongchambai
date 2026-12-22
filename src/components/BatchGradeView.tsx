@@ -42,6 +42,8 @@ interface ApiResult {
   data?: ParsedAiSheet;
   error?: string;
   retryableTimeout?: boolean;
+  retryableRateLimit?: boolean;
+  dailyQuota?: boolean;
 }
 
 async function parseErrorResponse(res: Response): Promise<ApiResult> {
@@ -55,7 +57,15 @@ async function parseErrorResponse(res: Response): Promise<ApiResult> {
 
   if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
     const isTimeout = res.status === 504 || res.status === 502;
-    return { ok: false, error: parsed.error, retryableTimeout: isTimeout };
+    const isDaily = Boolean(parsed.dailyQuota);
+    const isRateLimit = res.status === 429 && !isDaily;
+    return {
+      ok: false,
+      error: parsed.error,
+      retryableTimeout: isTimeout,
+      retryableRateLimit: isRateLimit,
+      dailyQuota: isDaily,
+    };
   }
   if (res.status === 413) {
     return {
@@ -125,10 +135,13 @@ async function requestGradeSheet(
             finalResult = { ok: true, data: evt.data as ParsedAiSheet };
           } else if (evt.type === 'error') {
             const st = Number(evt.status) || 500;
+            const isDaily = Boolean(evt.dailyQuota);
             finalResult = {
               ok: false,
               error: typeof evt.error === 'string' ? evt.error : 'Không thể đọc ảnh bài làm lúc này.',
               retryableTimeout: st === 504 || st === 502 || st === 503,
+              retryableRateLimit: st === 429 && !isDaily,
+              dailyQuota: isDaily,
             };
           }
         }
@@ -140,10 +153,14 @@ async function requestGradeSheet(
           if (evt.type === 'result' && evt.data) {
             finalResult = { ok: true, data: evt.data as ParsedAiSheet };
           } else if (evt.type === 'error') {
+            const st = Number(evt.status) || 500;
+            const isDaily = Boolean(evt.dailyQuota);
             finalResult = {
               ok: false,
               error: typeof evt.error === 'string' ? evt.error : 'Không thể đọc ảnh bài làm lúc này.',
-              retryableTimeout: true,
+              retryableTimeout: st === 504 || st === 502 || st === 503,
+              retryableRateLimit: st === 429 && !isDaily,
+              dailyQuota: isDaily,
             };
           }
         } catch {
@@ -188,6 +205,43 @@ async function requestGradeSheet(
   }
 }
 
+async function waitCancelable(ms: number, isCancelled?: () => boolean): Promise<boolean> {
+  const step = 250;
+  let elapsed = 0;
+  while (elapsed < ms) {
+    if (isCancelled?.()) return false;
+    await new Promise((r) => window.setTimeout(r, Math.min(step, ms - elapsed)));
+    elapsed += step;
+  }
+  return !isCancelled?.();
+}
+
+const RATE_LIMIT_DELAYS_MS = [5000, 10000, 18000];
+
+async function requestGradeSheetWithRetry(
+  payload: Record<string, unknown>,
+  options?: {
+    timeoutMs?: number;
+    onProgress?: () => void;
+    onRetryWait?: (secondsLeft: number, attempt: number) => void;
+    isCancelled?: () => boolean;
+  }
+): Promise<ApiResult> {
+  for (let attempt = 0; attempt <= RATE_LIMIT_DELAYS_MS.length; attempt++) {
+    const res = await requestGradeSheet(payload, options);
+    if (res.ok || !res.retryableRateLimit || attempt === RATE_LIMIT_DELAYS_MS.length) {
+      return res;
+    }
+    const delayMs = RATE_LIMIT_DELAYS_MS[attempt];
+    options?.onRetryWait?.(Math.round(delayMs / 1000), attempt + 1);
+    const shouldContinue = await waitCancelable(delayMs, options?.isCancelled);
+    if (!shouldContinue) {
+      return { ok: false, error: 'Đã dừng theo yêu cầu.' };
+    }
+  }
+  return { ok: false, error: 'Đã vượt giới hạn tốc độ gọi API.' };
+}
+
 type GradeMode = 'batch' | 'single';
 
 interface BatchGradeViewProps {
@@ -225,7 +279,7 @@ export function BatchGradeView({
 
   const [mode, setMode] = useState<GradeMode>('batch');
   const [preset, setPreset] = useState<CompressionPreset>('balanced');
-  const [concurrency, setConcurrency] = useState(3);
+  const [concurrency, setConcurrency] = useState(1);
   const [defaultExamCode, setDefaultExamCode] = useState('');
   const [dragging, setDragging] = useState(false);
 
@@ -377,22 +431,24 @@ export function BatchGradeView({
       let aiData: ParsedAiSheet | undefined;
       let usedPerPageFallback = false;
 
-      const combinedRes = await requestGradeSheet(
+      const combinedRes = await requestGradeSheetWithRetry(
         { ...commonPayload, images: preparedImages },
         {
-          timeoutMs: readyPages.length > 1 ? 26_000 : 38_000,
+          timeoutMs: readyPages.length > 1 ? 30_000 : 40_000,
           onProgress: () =>
             setSingleProgressText(
               readyPages.length > 1
                 ? `Đang phân tích ${readyPages.length} trang...`
                 : 'Đang phân tích bài làm...'
             ),
+          onRetryWait: (sec, att) =>
+            setSingleProgressText(`Chạm giới hạn tốc độ, tự thử lại lần ${att} sau ${sec}s...`),
         }
       );
 
       if (combinedRes.ok && combinedRes.data) {
         aiData = combinedRes.data;
-      } else if (readyPages.length > 1 && combinedRes.retryableTimeout) {
+      } else if (readyPages.length > 1 && combinedRes.retryableTimeout && !combinedRes.retryableRateLimit) {
         // Automatic fallback: read 1 page per HTTP request to bypass strict serverless timeouts
         usedPerPageFallback = true;
         const pageResults: ParsedAiSheet[] = [];
@@ -400,7 +456,7 @@ export function BatchGradeView({
           setSingleProgressText(
             `Mạng/máy chủ chậm, đang tách đọc trang ${i + 1}/${preparedImages.length}...`
           );
-          const pageRes = await requestGradeSheet(
+          const pageRes = await requestGradeSheetWithRetry(
             {
               ...commonPayload,
               images: [preparedImages[i]],
@@ -408,7 +464,11 @@ export function BatchGradeView({
               pageTotal: preparedImages.length,
             },
             {
-              timeoutMs: 38_000,
+              timeoutMs: 40_000,
+              onRetryWait: (sec, att) =>
+                setSingleProgressText(
+                  `Trang ${i + 1}: chạm giới hạn tốc độ, thử lại lần ${att} sau ${sec}s...`
+                ),
             }
           );
           if (!pageRes.ok || !pageRes.data) {
@@ -571,7 +631,7 @@ export function BatchGradeView({
     const refVersion = activeExam.versions[refCode] || Object.values(activeExam.versions)[0];
 
     try {
-      const parsedRes = await requestGradeSheet(
+      const parsedRes = await requestGradeSheetWithRetry(
         {
           imageBase64: item.compressedBase64,
           mimeType: item.mimeType || 'image/jpeg',
@@ -580,7 +640,22 @@ export function BatchGradeView({
           saCount: activeExam.saCount,
           examCodes: activeExam.examCodes,
         },
-        { timeoutMs: 32_000 }
+        {
+          timeoutMs: 38_000,
+          isCancelled: () => cancelRef.current,
+          onRetryWait: (sec, att) => {
+            setQueue((prev) =>
+              prev.map((q) =>
+                q.id === item.id
+                  ? {
+                      ...q,
+                      errorMessage: `Chạm giới hạn tốc độ, tự thử lại lần ${att} sau ${sec}s...`,
+                    }
+                  : q
+              )
+            );
+          },
+        }
       );
       if (!parsedRes.ok || !parsedRes.data) {
         throw new Error(parsedRes.error || 'Lỗi máy chủ khi đọc phiếu.');
@@ -628,6 +703,7 @@ export function BatchGradeView({
                 result: evaluated as GradingResultData,
                 tokensUsed,
                 durationMs,
+                errorMessage: undefined,
                 compressedBase64: undefined,
               }
             : q
@@ -667,6 +743,11 @@ export function BatchGradeView({
         const item = pending[idx];
         if (!item.compressedBase64) continue;
         await gradeBatchItem(item);
+        // Gentle spacing between sequential items reduces HTTP 429 rate-limit hits on free keys
+        if (idx + workerCount < pending.length && !cancelRef.current) {
+          const gapMs = workerCount === 1 ? 1500 : 800;
+          await waitCancelable(gapMs, () => cancelRef.current);
+        }
       }
     });
 
@@ -1323,7 +1404,11 @@ export function BatchGradeView({
                     {item.status === 'compressing' && 'Đang nén tối ưu ảnh...'}
                     {item.status === 'queued' &&
                       `Sẵn sàng · ${formatBytes(item.originalSize)} → ${formatBytes(item.compressedSize)}`}
-                    {item.status === 'grading' && 'Đang đọc phiếu & chấm điểm...'}
+                    {item.status === 'grading' && (
+                      <span className={item.errorMessage ? 'text-amber-700 font-medium' : ''}>
+                        {item.errorMessage || 'Đang đọc phiếu & chấm điểm...'}
+                      </span>
+                    )}
                     {item.status === 'error' && (
                       <span className="text-rose-700">{item.errorMessage}</span>
                     )}

@@ -233,7 +233,7 @@ function cleanJsonText(rawText: string): string {
     .trim();
 }
 
-function mapGeminiError(error: unknown): { status: number; message: string } {
+function mapGeminiError(error: unknown): { status: number; message: string; dailyQuota?: boolean } {
   const raw = error instanceof Error ? error.message : String(error);
   const statusMatch = (error as { status?: number })?.status;
   if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED') || statusMatch === 403) {
@@ -244,10 +244,13 @@ function mapGeminiError(error: unknown): { status: number; message: string } {
     };
   }
   if (raw.includes('RESOURCE_EXHAUSTED') || statusMatch === 429) {
+    const isDaily = /per\s*day|daily|PerDay/i.test(raw);
     return {
       status: 429,
-      message:
-        'Hệ thống đang đạt giới hạn tốc độ tạm thời. Vui lòng giảm số ảnh chạy song song hoặc thử lại sau ít giây.',
+      dailyQuota: isDaily,
+      message: isDaily
+        ? 'Khóa Gemini API đã chạm hạn mức lượt gọi trong ngày. Vui lòng thử lại vào ngày mai hoặc bật gói trả phí (billing) cho khóa API.'
+        : 'Đang chạm giới hạn tốc độ gọi API theo phút (429). Hệ thống sẽ tự động giãn cách và thử lại — hoặc giảm luồng song song về 1.',
     };
   }
   if (raw.includes('DEADLINE_EXCEEDED') || raw.includes('timeout') || statusMatch === 504) {
@@ -406,7 +409,12 @@ async function startServer() {
         clearInterval(heartbeat);
         console.error('[grade-sheet stream] Error:', err);
         const mapped = mapGeminiError(err);
-        sendLine({ type: 'error', status: mapped.status, error: mapped.message });
+        sendLine({
+          type: 'error',
+          status: mapped.status,
+          error: mapped.message,
+          dailyQuota: Boolean(mapped.dailyQuota),
+        });
         res.end();
         return;
       }
@@ -428,7 +436,7 @@ async function startServer() {
     } catch (err) {
       console.error('[grade-sheet] Error:', err);
       const mapped = mapGeminiError(err);
-      res.status(mapped.status).json({ error: mapped.message });
+      res.status(mapped.status).json({ error: mapped.message, dailyQuota: Boolean(mapped.dailyQuota) });
     }
   });
 
