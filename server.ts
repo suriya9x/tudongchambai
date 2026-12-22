@@ -48,32 +48,32 @@ function buildAccurateMcqPrompt(body: GradeSheetBody, pageCount: number): string
 
   const lines: string[] = [
     pageCount > 1
-      ? `Các ${pageCount} ảnh sau là các trang của CÙNG 1 HỌC SINH. Hãy đọc cẩn thận và chính xác thông tin & TẤT CẢ đáp án trắc nghiệm (bỏ qua phần tự luận).`
+      ? `Các ${pageCount} ảnh sau là các trang của CÙNG 1 HỌC SINH. Hãy đọc cẩn thận thông tin & TẤT CẢ đáp án trắc nghiệm (bỏ qua phần tự luận).`
       : isSingleOfMany
         ? `Đây là TRANG ${(body.pageIndex ?? 0) + 1}/${body.pageTotal} của 1 học sinh. CHỈ trả về các câu trắc nghiệm CÓ XUẤT HIỆN trên trang này (không liệt kê câu của trang khác). Bỏ qua phần tự luận.`
-        : 'Hãy đọc thật cẩn thận và chính xác thông tin học sinh & TẤT CẢ đáp án trắc nghiệm trên ảnh (bỏ qua phần tự luận).',
+        : 'Hãy đọc thật cẩn thận thông tin học sinh & TẤT CẢ đáp án trắc nghiệm trên ảnh (bỏ qua phần tự luận).',
     '',
     'QUY TẮC ĐỌC CHÍNH XÁC (RẤT QUAN TRỌNG):',
-    '- Hỗ trợ cả phiếu tô bong bóng (OMR) LẪN đề thi in sẵn học sinh khoanh tròn, gạch chân, đánh dấu X/✓ hoặc viết chữ A/B/C/D bên cạnh.',
-    '- Nếu phiếu chia nhiều cột (VD: 1-10, 11-20, 21-30...), bám đúng SỐ CÂU in sẵn trên từng dòng. TUYỆT ĐỐI không lệch dòng khi có câu bỏ trống.',
-    '- Nếu học sinh gạch bỏ đáp án cũ rồi khoanh/tô rõ đáp án mới, chỉ lấy ĐÁP ÁN MỚI. Chỉ ghi "?" khi 2 đáp án cùng được chọn rõ ràng ngang nhau.',
-    '- Kiểm tra lại từng số câu "q" trước khi xuất JSON.',
+    '- Hỗ trợ 3 kiểu bài Việt Nam: (a) giấy thi kẻ ngang học sinh tự viết tay dạng "Câu 1: A", "1. B", "1) C", "1-D"; (b) phiếu tô bong bóng OMR; (c) đề in sẵn học sinh khoanh tròn/gạch chân/đánh dấu X.',
+    '- CHỐNG THẤM MỰC MẶT SAU: Giấy thi rất hay bị in mờ/thấm ngược chữ viết tay từ mặt sau (chữ ngược chiều gương, màu xám/mờ nhạt nằm sau dòng kẻ). BỎ QUA HOÀN TOÀN chữ ngược chiều/mờ đó! CHỈ đọc nét chữ viết tay rõ nét, xuôi chiều ở mặt trước (thường mực bút bi xanh hoặc đen đậm).',
+    '- Bám đúng SỐ CÂU viết/in trên từng dòng (q). TUYỆT ĐỐI không lệch dòng khi có câu bỏ trống.',
+    '- Nếu học sinh gạch bỏ đáp án cũ rồi viết/khoanh/tô rõ đáp án mới, chỉ lấy ĐÁP ÁN MỚI. Chỉ ghi "?" khi 2 đáp án cùng được chọn rõ ràng ngang nhau.',
+    '- Kiểm tra lại từng cặp {q, a} trước khi xuất JSON.',
     '',
-    '1. Thông tin học sinh:',
+    '1. Thông tin học sinh (tìm ở khung đầu trang, VD mục "HỌ TÊN THÍ SINH", "SBD"):',
     '- studentName: họ tên học sinh (không thấy/mờ để "").',
-    '- studentCode: SBD/mã học sinh (không thấy/mờ để "").',
-    '- examCode: mã đề in/tô trên bài (chỉ ghi nếu nhìn rõ; không chắc để "", KHÔNG đoán mò).',
+    '- studentCode: SBD/mã học sinh (không thấy/trống để "").',
+    '- examCode: mã đề (chỉ ghi nếu nhìn rõ; giấy kẻ ngang không ghi mã đề thì để "", KHÔNG đoán mò).',
   ];
 
   if (codes.length > 0) {
-    lines.push(`  (Mã đề hợp lệ của bộ đề: ${codes.join(', ')})`);
+    lines.push(`  (Mã đề hợp lệ tham khảo: ${codes.join(', ')})`);
   }
 
   if (mcqCount > 0) {
     lines.push(
       `2. mcq — Trắc nghiệm nhiều lựa chọn (tối đa câu 1..${mcqCount}):`,
-      '   Mỗi phần tử { "q": <số câu in trên giấy>, "a": <"A"|"B"|"C"|"D"|""|"?"> }.',
-      '   Không làm/bỏ trống thì "a": "". Nếu nhìn không chắc chắn giữa 2 ô, vẫn ghi đáp án khả năng cao nhất và thêm "M<số câu>" vào mảng uncertain.'
+      '   Mỗi phần tử { "q": <số câu>, "a": <"A"|"B"|"C"|"D"|""|"?"> }.'
     );
   } else {
     lines.push('2. mcq: trả [].');
@@ -82,8 +82,7 @@ function buildAccurateMcqPrompt(body: GradeSheetBody, pageCount: number): string
   if (tfCount > 0) {
     lines.push(
       `3. tf — Đúng/Sai 4 ý a,b,c,d (tối đa câu 1..${tfCount}):`,
-      '   Mỗi phần tử { "q": <số câu>, "a": "<4 ký tự theo thứ tự a,b,c,d>" }.',
-      '   Dùng D=Đúng (Đ/✓ cột Đúng), S=Sai (✗/✓ cột Sai), -=bỏ trống, ?=tô cả 2. VD: "DSDS", "DD-S".'
+      '   Mỗi phần tử { "q": <số câu>, "a": "<4 ký tự theo thứ tự a,b,c,d>" }. Dùng D=Đúng, S=Sai, -=bỏ trống, ?=tô cả 2.'
     );
   } else {
     lines.push('3. tf: trả [].');
@@ -92,15 +91,16 @@ function buildAccurateMcqPrompt(body: GradeSheetBody, pageCount: number): string
   if (saCount > 0) {
     lines.push(
       `4. sa — Trả lời ngắn (tối đa câu 1..${saCount}):`,
-      '   Mỗi phần tử { "q": <số câu>, "a": "<số/giá trị học sinh viết hoặc tô>" }. Dùng dấu chấm "." cho số thập phân. Không làm để "".'
+      '   Mỗi phần tử { "q": <số câu>, "a": "<số/giá trị học sinh viết hoặc tô>" }. Dùng "." cho số thập phân.'
     );
   } else {
     lines.push('4. sa: trả [].');
   }
 
   lines.push(
-    '5. uncertain: danh sách mã câu bị mờ, tẩy xóa hoặc khó đọc (VD ["M4","ĐS2","TLN1"]). Nếu rõ hết để [].',
-    '6. confidenceNote: để "" hoặc ghi chú ngắn <= 12 từ nếu ảnh mờ/nghiêng/khó đọc.'
+    '5. uncertain: danh sách mã câu bị mờ/khó đọc (VD ["M4","ĐS2"]). Rõ hết để [].',
+    '6. confidenceNote: "" hoặc ghi chú ngắn <= 12 từ nếu ảnh mờ/nghiêng.',
+    'CHỈ trả về JSON hợp lệ đúng các khóa: studentName, studentCode, examCode, mcq, tf, sa, uncertain, confidenceNote.'
   );
 
   return lines.join('\n');
@@ -117,10 +117,7 @@ function getResponseSchema() {
         type: 'array',
         items: {
           type: 'object',
-          properties: {
-            q: { type: 'integer' },
-            a: { type: 'string' },
-          },
+          properties: { q: { type: 'integer' }, a: { type: 'string' } },
           required: ['q', 'a'],
         },
       },
@@ -128,10 +125,7 @@ function getResponseSchema() {
         type: 'array',
         items: {
           type: 'object',
-          properties: {
-            q: { type: 'integer' },
-            a: { type: 'string' },
-          },
+          properties: { q: { type: 'integer' }, a: { type: 'string' } },
           required: ['q', 'a'],
         },
       },
@@ -139,17 +133,11 @@ function getResponseSchema() {
         type: 'array',
         items: {
           type: 'object',
-          properties: {
-            q: { type: 'integer' },
-            a: { type: 'string' },
-          },
+          properties: { q: { type: 'integer' }, a: { type: 'string' } },
           required: ['q', 'a'],
         },
       },
-      uncertain: {
-        type: 'array',
-        items: { type: 'string' },
-      },
+      uncertain: { type: 'array', items: { type: 'string' } },
       confidenceNote: { type: 'string' },
     },
     required: ['studentName', 'studentCode', 'examCode', 'mcq', 'tf', 'sa', 'uncertain', 'confidenceNote'],
@@ -227,10 +215,22 @@ function extractUsage(interaction: unknown): { inputTokens?: number; outputToken
 }
 
 function cleanJsonText(rawText: string): string {
-  return rawText
+  const stripped = rawText
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/, '')
     .trim();
+  const start = stripped.indexOf('{');
+  const end = stripped.lastIndexOf('}');
+  if (start >= 0 && end > start) {
+    return stripped.slice(start, end + 1);
+  }
+  return stripped;
+}
+
+function isRateLimitError(error: unknown): boolean {
+  const raw = error instanceof Error ? error.message : String(error);
+  const status = (error as { status?: number })?.status;
+  return status === 429 || raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429');
 }
 
 function mapGeminiError(error: unknown): { status: number; message: string; dailyQuota?: boolean } {
@@ -249,7 +249,7 @@ function mapGeminiError(error: unknown): { status: number; message: string; dail
       status: 429,
       dailyQuota: isDaily,
       message: isDaily
-        ? 'Khóa Gemini API đã chạm hạn mức lượt gọi trong ngày. Vui lòng thử lại vào ngày mai hoặc bật gói trả phí (billing) cho khóa API.'
+        ? 'Các model Gemini miễn phí đã hết hạn mức hôm nay. Bạn có thể cấu hình thêm GROQ_API_KEY hoặc OPENROUTER_API_KEY (miễn phí) trong biến môi trường, hoặc bật thanh toán cho Gemini API.'
         : 'Đang chạm giới hạn tốc độ gọi API theo phút (429). Hệ thống sẽ tự động giãn cách và thử lại — hoặc giảm luồng song song về 1.',
     };
   }
@@ -291,6 +291,196 @@ function normalizeImages(
     });
 }
 
+async function callOpenAiCompatibleVision(params: {
+  url: string;
+  apiKey: string;
+  model: string;
+  prompt: string;
+  images: Array<{ data: string; mimeType: string }>;
+  extraHeaders?: Record<string, string>;
+}): Promise<{ data: Record<string, unknown>; usage: { inputTokens?: number; outputTokens?: number } }> {
+  const content: Array<
+    | { type: 'text'; text: string }
+    | { type: 'image_url'; image_url: { url: string } }
+  > = [];
+
+  params.images.forEach((img, idx) => {
+    if (params.images.length > 1) {
+      content.push({ type: 'text', text: `[Trang ${idx + 1}/${params.images.length}]` });
+    }
+    content.push({
+      type: 'image_url',
+      image_url: { url: `data:${img.mimeType};base64,${img.data}` },
+    });
+  });
+  content.push({ type: 'text', text: params.prompt });
+
+  const resp = await fetch(params.url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${params.apiKey}`,
+      ...(params.extraHeaders || {}),
+    },
+    body: JSON.stringify({
+      model: params.model,
+      messages: [
+        {
+          role: 'system',
+          content:
+            'Bạn là chuyên gia OCR bài thi viết tay và phiếu trắc nghiệm Việt Nam. Bỏ qua chữ thấm ngược mờ từ mặt sau. Chỉ trả về JSON hợp lệ, không kèm giải thích.',
+        },
+        { role: 'user', content },
+      ],
+      temperature: 0,
+      response_format: { type: 'json_object' },
+    }),
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    const e = new Error(`${resp.status}: ${errText.slice(0, 200)}`) as Error & { status?: number };
+    e.status = resp.status;
+    throw e;
+  }
+
+  const json = (await resp.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+    usage?: { prompt_tokens?: number; completion_tokens?: number };
+  };
+  const raw = json.choices?.[0]?.message?.content?.trim() || '';
+  if (!raw) throw new Error('EMPTY_MODEL_OUTPUT');
+  const parsed = sanitizeParsedResult(JSON.parse(cleanJsonText(raw)) as Record<string, unknown>);
+  return {
+    data: parsed,
+    usage: {
+      inputTokens: json.usage?.prompt_tokens,
+      outputTokens: json.usage?.completion_tokens,
+    },
+  };
+}
+
+async function runWithProviderFallback(params: {
+  images: Array<{ data: string; mimeType: string }>;
+  prompt: string;
+  onProgress?: () => void;
+}): Promise<{ data: Record<string, unknown>; usage: { inputTokens?: number; outputTokens?: number }; provider: string }> {
+  const inputBlocks: Array<
+    { type: 'image'; mime_type: string; data: string } | { type: 'text'; text: string }
+  > = [];
+  params.images.forEach((img, idx) => {
+    if (params.images.length > 1) {
+      inputBlocks.push({ type: 'text', text: `[Trang ${idx + 1}/${params.images.length}]` });
+    }
+    inputBlocks.push({
+      type: 'image',
+      mime_type: img.mimeType,
+      data: img.data,
+    });
+  });
+  inputBlocks.push({ type: 'text', text: params.prompt });
+
+  let lastError: unknown;
+
+  // 1. Primary Gemini chain: gemini-helium -> gemini-3.5-flash-lite (separate free quota!)
+  if (process.env.GEMINI_API_KEY) {
+    const geminiModels: Array<{ model: 'gemini-helium' | 'gemini-3.5-flash-lite'; thinking: 'low' | 'minimal' }> = [
+      { model: 'gemini-helium', thinking: 'low' },
+      { model: 'gemini-3.5-flash-lite', thinking: 'low' },
+    ];
+
+    for (const candidate of geminiModels) {
+      try {
+        const stream = await ai.interactions.create({
+          model: candidate.model,
+          system_instruction:
+            'Bạn là chuyên gia OMR/OCR phiếu thi và giấy thi viết tay Việt Nam. Bỏ qua chữ thấm mực ngược từ mặt sau. Chỉ xuất JSON chuẩn theo schema.',
+          input: inputBlocks,
+          generation_config: { thinking_level: candidate.thinking },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: getResponseSchema(),
+          },
+          stream: true,
+          store: false,
+        });
+
+        let accumulated = '';
+        let usage: { inputTokens?: number; outputTokens?: number } = {};
+        let lastTick = 0;
+
+        for await (const event of stream) {
+          if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+            accumulated += event.delta.text;
+            const now = Date.now();
+            if (now - lastTick > 600) {
+              lastTick = now;
+              params.onProgress?.();
+            }
+          } else if (event.event_type === 'interaction.completed') {
+            usage = extractUsage(event.interaction);
+          }
+        }
+
+        const cleaned = cleanJsonText(accumulated);
+        if (!cleaned) throw new Error('EMPTY_MODEL_OUTPUT');
+        const parsed = sanitizeParsedResult(JSON.parse(cleaned) as Record<string, unknown>);
+        return { data: parsed, usage, provider: candidate.model };
+      } catch (err) {
+        lastError = err;
+        console.warn(`[grade-sheet] ${candidate.model} failed:`, err instanceof Error ? err.message : err);
+        if (!isRateLimitError(err)) {
+          // Only keep falling through to secondary model/providers if rate-limited or empty
+          if (candidate.model === 'gemini-helium' && String(err).includes('EMPTY_MODEL_OUTPUT')) {
+            continue;
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  // 2. Optional FREE fallback: Groq Vision (configured via GROQ_API_KEY env var)
+  if (process.env.GROQ_API_KEY) {
+    try {
+      params.onProgress?.();
+      const groqRes = await callOpenAiCompatibleVision({
+        url: 'https://api.groq.com/openai/v1/chat/completions',
+        apiKey: process.env.GROQ_API_KEY,
+        model: process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b',
+        prompt: params.prompt,
+        images: params.images,
+      });
+      return { ...groqRes, provider: 'groq' };
+    } catch (err) {
+      lastError = err;
+      console.warn('[grade-sheet] groq fallback failed:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  // 3. Optional FREE fallback: OpenRouter free vision router (configured via OPENROUTER_API_KEY env var)
+  if (process.env.OPENROUTER_API_KEY) {
+    try {
+      params.onProgress?.();
+      const orRes = await callOpenAiCompatibleVision({
+        url: 'https://openrouter.ai/api/v1/chat/completions',
+        apiKey: process.env.OPENROUTER_API_KEY,
+        model: process.env.OPENROUTER_VISION_MODEL || 'openrouter/free',
+        prompt: params.prompt,
+        images: params.images,
+        extraHeaders: { 'X-Title': 'ChamBai' },
+      });
+      return { ...orRes, provider: 'openrouter' };
+    } catch (err) {
+      lastError = err;
+      console.warn('[grade-sheet] openrouter fallback failed:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  throw lastError || new Error('Chưa cấu hình GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY.');
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '16mb' }));
@@ -313,47 +503,15 @@ async function startServer() {
       return;
     }
 
-    if (!process.env.GEMINI_API_KEY) {
+    if (!process.env.GEMINI_API_KEY && !process.env.GROQ_API_KEY && !process.env.OPENROUTER_API_KEY) {
       res.status(500).json({
-        error: 'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng kiểm tra Settings > Secrets.',
+        error: 'Chưa cấu hình khóa API đọc ảnh trên máy chủ (GEMINI_API_KEY, GROQ_API_KEY hoặc OPENROUTER_API_KEY).',
       });
       return;
     }
 
     const prompt = buildAccurateMcqPrompt(body!, normalizedImages.length);
     const wantsStream = Boolean(body?.stream);
-
-    const inputBlocks: Array<
-      { type: 'image'; mime_type: string; data: string } | { type: 'text'; text: string }
-    > = [];
-    normalizedImages.forEach((img, idx) => {
-      if (normalizedImages.length > 1) {
-        inputBlocks.push({ type: 'text', text: `[Trang ${idx + 1}/${normalizedImages.length}]` });
-      }
-      inputBlocks.push({
-        type: 'image',
-        mime_type: img.mimeType,
-        data: img.data,
-      });
-    });
-    inputBlocks.push({ type: 'text', text: prompt });
-
-    const commonConfig = {
-      // gemini-helium + low thinking delivers far higher OMR/circle/row-alignment accuracy than flash-lite minimal
-      model: 'gemini-helium' as const,
-      system_instruction:
-        'Bạn là chuyên gia OMR/OCR phiếu thi và đề thi học sinh Việt Nam. Ưu tiên đọc ĐÚNG SỐ CÂU và ĐÁP ÁN tuyệt đối, không lệch dòng, bỏ qua phần tự luận. Chỉ xuất JSON chuẩn theo schema.',
-      input: inputBlocks,
-      generation_config: {
-        thinking_level: 'low' as const,
-      },
-      response_format: {
-        type: 'text' as const,
-        mime_type: 'application/json' as const,
-        schema: getResponseSchema(),
-      },
-      store: false,
-    };
 
     if (wantsStream) {
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -369,45 +527,22 @@ async function startServer() {
       };
 
       sendLine({ type: 'start', pages: normalizedImages.length });
-      const heartbeat = setInterval(() => {
-        sendLine({ type: 'ping' });
-      }, 2000);
+      const heartbeat = setInterval(() => sendLine({ type: 'ping' }), 2000);
 
       try {
-        const stream = await ai.interactions.create({
-          ...commonConfig,
-          stream: true,
+        const result = await runWithProviderFallback({
+          images: normalizedImages,
+          prompt,
+          onProgress: () => sendLine({ type: 'progress' }),
         });
-
-        let accumulated = '';
-        let usage: { inputTokens?: number; outputTokens?: number } = {};
-        let lastTick = 0;
-
-        for await (const event of stream) {
-          if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
-            accumulated += event.delta.text;
-            const now = Date.now();
-            if (now - lastTick > 600) {
-              lastTick = now;
-              sendLine({ type: 'progress', chars: accumulated.length });
-            }
-          } else if (event.event_type === 'interaction.completed') {
-            usage = extractUsage(event.interaction);
-          }
-        }
-
         clearInterval(heartbeat);
-        const cleaned = cleanJsonText(accumulated);
-        if (!cleaned) {
-          throw new Error('EMPTY_MODEL_OUTPUT');
-        }
-        const parsed = sanitizeParsedResult(JSON.parse(cleaned) as Record<string, unknown>);
-        sendLine({ type: 'result', data: { ...parsed, usage } });
+        console.log(`[grade-sheet] Graded via ${result.provider}`);
+        sendLine({ type: 'result', data: { ...result.data, usage: result.usage } });
         res.end();
         return;
       } catch (err) {
         clearInterval(heartbeat);
-        console.error('[grade-sheet stream] Error:', err);
+        console.error('[grade-sheet] Error:', err);
         const mapped = mapGeminiError(err);
         sendLine({
           type: 'error',
@@ -421,18 +556,12 @@ async function startServer() {
     }
 
     try {
-      const interaction = await ai.interactions.create(commonConfig);
-      const rawText = interaction.output_text?.trim();
-      if (!rawText) {
-        throw new Error('EMPTY_MODEL_OUTPUT');
-      }
-      const parsed = sanitizeParsedResult(JSON.parse(cleanJsonText(rawText)) as Record<string, unknown>);
-      const usage = extractUsage(interaction);
-
-      res.json({
-        ...parsed,
-        usage,
+      const result = await runWithProviderFallback({
+        images: normalizedImages,
+        prompt,
       });
+      console.log(`[grade-sheet] Graded via ${result.provider}`);
+      res.json({ ...result.data, usage: result.usage });
     } catch (err) {
       console.error('[grade-sheet] Error:', err);
       const mapped = mapGeminiError(err);

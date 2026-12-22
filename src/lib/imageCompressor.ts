@@ -18,22 +18,22 @@ const PRESET_CONFIG: Record<
     maxDim: 1080,
     quality: 0.72,
     grayscale: true,
-    label: 'Nhanh',
-    desc: '1080px · Đen trắng dịu · ~70-120 KB · Tốt cho phiếu tô bút chì đậm',
+    label: 'Nhanh (Phiếu in)',
+    desc: '1080px · Đen trắng · Chỉ dùng cho phiếu tô in sạch (không nên dùng cho giấy viết tay thấm mực)',
   },
   balanced: {
     maxDim: 1280,
     quality: 0.8,
     grayscale: false,
     label: 'Cân bằng (Khuyên dùng)',
-    desc: '1280px · Giữ màu mực · ~110-200 KB · Đọc chính xác nhất bút bi/chì/khoanh tròn',
+    desc: '1280px · Giữ màu mực xanh · Tách rõ chữ viết mặt trước với nét thấm mực mặt sau',
   },
   high: {
     maxDim: 1600,
     quality: 0.85,
     grayscale: false,
     label: 'Độ nét cao',
-    desc: '1600px · Rất nét · ~180-320 KB · Khi đề nhiều cột, chụp xa hoặc chữ nhỏ',
+    desc: '1600px · Rất nét · Khi giấy bị thấm mực nhiều, chụp xa hoặc chữ viết nhỏ',
   },
 };
 
