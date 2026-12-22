@@ -468,27 +468,37 @@ function findRightmostCharBox(surface: GraySurface, box: BBox): BBox {
     }
   }
 
-  const segs: Array<{ x0: number; x1: number; w: number }> = [];
+  const segs: Array<{ x0: number; x1: number; w: number; mass: number }> = [];
   let inS = false;
   let ss = 0;
+  let segMass = 0;
   for (let i = 0; i < col.length; i++) {
     if (col[i] > 1) {
       if (!inS) {
         inS = true;
         ss = i;
+        segMass = 0;
       }
+      segMass += col[i];
     } else if (inS) {
-      if (i - ss >= 5) segs.push({ x0: rx0 + ss, x1: rx0 + i - 1, w: i - ss });
+      if (i - ss >= 5 && segMass >= 22) {
+        segs.push({ x0: rx0 + ss, x1: rx0 + i - 1, w: i - ss, mass: segMass });
+      }
       inS = false;
     }
   }
-  if (inS && col.length - ss >= 5) {
-    segs.push({ x0: rx0 + ss, x1: rx1, w: col.length - ss });
+  if (inS && col.length - ss >= 5 && segMass >= 22) {
+    segs.push({ x0: rx0 + ss, x1: rx1, w: col.length - ss, mass: segMass });
+  }
+
+  // Drop trailing punctuation specks (tiny mass compared to real letter)
+  while (segs.length >= 2 && segs[segs.length - 1].mass < 35 && segs[segs.length - 1].w < 12) {
+    segs.pop();
   }
 
   if (segs.length >= 2) {
     const last = segs[segs.length - 1];
-    if (last.w >= 10 && last.w <= 66) {
+    if (last.w >= 10 && last.w <= 68) {
       return { x0: last.x0, x1: last.x1, y0: ry0, y1: ry1, w: last.w, h: ry1 - ry0 };
     }
   }
@@ -713,7 +723,8 @@ async function extractColumnAnswers(
     if (filtered.length === 0 && b.text && isMetadataHeaderLine(b.text)) continue;
     if (
       filtered.length >= 3 &&
-      ((b.text && isEssayHeadingLine(b.text)) || (b.w > typicalHeaderW * 1.32 && boxes.length >= 6))
+      ((b.text && isEssayHeadingLine(b.text)) ||
+        (i >= Math.floor(boxes.length * 0.6) && b.w > typicalHeaderW * 1.45 && boxes.length >= 6))
     ) {
       break;
     }
@@ -724,8 +735,10 @@ async function extractColumnAnswers(
     return { answers: [], matched: false, modeLabel: 'few', rawText };
   }
 
-  // Check if this column uses alternating 2-line layout ("Câu 1:\nA")
-  const narrowCutoff = Math.max(76, typicalHeaderW * 0.56);
+  // Check if this column genuinely uses alternating 2-line layout ("Câu 1:\nA\nCâu 2:\nC...")
+  // Using strictly relative header width + high transition ratio (>= 60%) prevents compact
+  // same-line lists ("2 A", "3 A", "10 C") from ever being misclassified as 2-line layout.
+  const narrowCutoff = typicalHeaderW * 0.56;
   const isNarrow = filtered.map((b) => b.w < narrowCutoff);
   let narrowCount = 0;
   let transitions = 0;
@@ -734,7 +747,11 @@ async function extractColumnAnswers(
     if (i > 0 && isNarrow[i] !== isNarrow[i - 1]) transitions++;
   }
 
-  const isAlternating = filtered.length >= 4 && narrowCount >= 3 && transitions >= 3;
+  const transitionRatio = transitions / Math.max(1, filtered.length - 1);
+  const isAlternating =
+    filtered.length >= 4 &&
+    narrowCount >= Math.floor(filtered.length * 0.35) &&
+    transitionRatio >= 0.60;
 
   if (isAlternating) {
     const answerBoxes: BBox[] = [];
