@@ -239,15 +239,19 @@ function MainApp() {
   }
 
   async function handleDeleteResult(resultId: string) {
-    if (!selectedClassId) return;
-    await deleteGradingResult(selectedClassId, resultId);
+    const target = results.find((r) => r.id === resultId);
+    const classId = target?.classId || selectedClassId;
+    if (!classId) return;
+    await deleteGradingResult(classId, resultId);
     const next = results.filter((r) => r.id !== resultId);
     setResults(next);
-    const { gradedCount, avgScore } = await syncClassSummaryStats(selectedClassId, next);
+    const { gradedCount, avgScore } = await syncClassSummaryStats(classId, next);
     setClasses((prev) =>
-      prev.map((c) => (c.id === selectedClassId ? { ...c, gradedCount, avgScore } : c))
+      prev.map((c) => (c.id === classId ? { ...c, gradedCount, avgScore } : c))
     );
-    showToast('Đã xóa bài chấm.');
+    showToast(
+      target ? `Đã xóa kết quả của ${target.studentName}.` : 'Đã xóa kết quả học sinh.'
+    );
   }
 
   async function handleRegradeClass(exam: ExamWithVersions) {

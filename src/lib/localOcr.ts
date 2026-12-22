@@ -25,7 +25,16 @@ interface BBox {
 interface GraySurface {
   width: number;
   height: number;
-  gray: Uint8Array;
+  gray: Uint8Array<ArrayBuffer>;
+}
+
+interface TesseractLineNode {
+  text?: string;
+  bbox?: { x0: number; y0: number; x1: number; y1: number };
+}
+
+interface TesseractBlockNode {
+  paragraphs?: Array<{ lines?: TesseractLineNode[] }>;
 }
 
 let cachedWorkerPromise: Promise<Worker> | null = null;
@@ -64,8 +73,8 @@ function loadImgFromSrc(src: string): Promise<HTMLImageElement> {
 }
 
 /**
- * Smooth grayscale dilation (actually min-filter on white background = boldens dark ink strokes 1px)
- * so pen strokes broken by printed dotted lines reconnect cleanly without adding noise.
+ * Gentle stroke bolding (4-neighbor min-filter blended on white background)
+ * to heal hairline gaps caused by dotted notebook lines.
  */
 function boldenInkSoft(src: Uint8Array, w: number, h: number): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(src.length);
@@ -73,13 +82,8 @@ function boldenInkSoft(src: Uint8Array, w: number, h: number): Uint8Array<ArrayB
   for (let y = 1; y < h - 1; y++) {
     const row = y * w;
     for (let x = 1; x < w - 1; x++) {
-      // Soft 4-neighbor + center minimum (slightly gentler than full 3x3 square)
       const c = src[row + x];
-      const u = src[row - w + x];
-      const d = src[row + w + x];
-      const l = src[row + x - 1];
-      const r = src[row + x + 1];
-      const m = Math.min(c, u, d, l, r);
+      const m = Math.min(c, src[row - w + x], src[row + w + x], src[row + x - 1], src[row + x + 1]);
       out[row + x] = Math.round(c * 0.35 + m * 0.65);
     }
   }
@@ -87,8 +91,32 @@ function boldenInkSoft(src: Uint8Array, w: number, h: number): Uint8Array<ArrayB
 }
 
 /**
- * Removes tiny 1-pixel isolated speckles from a grayscale ink map (white = 255).
+ * Slightly stronger disk-style bolding (3x3 cross/neighbor min) exclusively for cropped
+ * single letters so open-loop handwritten "B" and thin "C" connect cleanly for PSM 10 OCR.
  */
+function boldenInkForSingleChar(src: Uint8Array, w: number, h: number): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(src.length);
+  out.fill(255);
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const m = Math.min(
+        src[row + x],
+        src[row - w + x],
+        src[row + w + x],
+        src[row + x - 1],
+        src[row + x + 1],
+        src[row - w + x - 1],
+        src[row - w + x + 1],
+        src[row + w + x - 1],
+        src[row + w + x + 1]
+      );
+      out[row + x] = m;
+    }
+  }
+  return out;
+}
+
 function despeckleGray(gray: Uint8Array, w: number, h: number, threshold = 215): void {
   const copy = new Uint8Array(gray);
   for (let y = 1; y < h - 1; y++) {
@@ -105,16 +133,55 @@ function despeckleGray(gray: Uint8Array, w: number, h: number, threshold = 215):
       if (copy[idx - w + 1] < threshold) inkNeighbors++;
       if (copy[idx + w - 1] < threshold) inkNeighbors++;
       if (copy[idx + w + 1] < threshold) inkNeighbors++;
-      if (inkNeighbors <= 1) {
-        gray[idx] = 255;
-      }
+      if (inkNeighbors <= 1) gray[idx] = 255;
     }
   }
 }
 
+function surfaceToDataUrl(surface: GraySurface, pad = 0): string {
+  const { width, height, gray } = surface;
+  const outW = width + pad * 2;
+  const outH = height + pad * 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Trình duyệt không hỗ trợ xử lý ảnh.');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, outW, outH);
+
+  const imgData = ctx.createImageData(width, height);
+  const d = imgData.data;
+  for (let i = 0; i < width * height; i++) {
+    const v = gray[i];
+    const p = i * 4;
+    d[p] = v;
+    d[p + 1] = v;
+    d[p + 2] = v;
+    d[p + 3] = 255;
+  }
+  ctx.putImageData(imgData, pad, pad);
+  return canvas.toDataURL('image/png');
+}
+
+function cropSurface(surface: GraySurface, x0: number, y0: number, x1: number, y1: number): GraySurface {
+  const sx = Math.max(0, Math.floor(x0));
+  const sy = Math.max(0, Math.floor(y0));
+  const ex = Math.min(surface.width - 1, Math.ceil(x1));
+  const ey = Math.min(surface.height - 1, Math.ceil(y1));
+  const width = Math.max(1, ex - sx + 1);
+  const height = Math.max(1, ey - sy + 1);
+  const gray = new Uint8Array(width * height);
+  for (let y = 0; y < height; y++) {
+    const sOff = (sy + y) * surface.width + sx;
+    const dOff = y * width;
+    gray.set(surface.gray.subarray(sOff, sOff + width), dOff);
+  }
+  return { width, height, gray };
+}
+
 /**
  * Smooth continuous blue-ink isolation or adaptive dark-ink thresholding.
- * Returns both a data URL for preview/Tesseract and the raw grayscale surface for crop-level PSM 10 OCR.
  */
 async function preprocessSurface(
   srcDataUrl: string,
@@ -144,22 +211,19 @@ async function preprocessSurface(
   const imageData = ctx.getImageData(0, 0, width, height);
   const d = imageData.data;
   const totalPixels = width * height;
-  let gray = new Uint8Array(totalPixels);
+  let gray: Uint8Array<ArrayBuffer> = new Uint8Array(totalPixels);
 
   if (filterMode === 'blue_ink') {
-    // Map slider (8..40, default 18) to normalized blue-excess floor (~0.02..0.09, default ~0.036)
-    const floor = 0.012 + (blueSensitivity - 8) * 0.0024;
+    const floor = 0.015 + (blueSensitivity - 8) * 0.0026;
     for (let i = 0; i < totalPixels; i++) {
       const p = i * 4;
       const r = d[p] / 255;
       const g = d[p + 1] / 255;
       const b = d[p + 2] / 255;
       const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      // Continuous blue/indigo excess rejects neutral gray bleed-through & black printed rules completely
       const blueExcess = b - Math.max(r, g * 0.92);
       if (blueExcess > floor && lum < 0.89) {
-        // Strong gamma boost keeps faint bottom-of-page pen strokes crisp and dark
-        const strength = Math.min(1, Math.pow((blueExcess - floor) * 7.8, 0.82));
+        const strength = Math.min(1, Math.pow((blueExcess - floor) * 8.0, 0.82));
         gray[i] = Math.round(255 * (1 - strength));
       } else {
         gray[i] = 255;
@@ -167,7 +231,6 @@ async function preprocessSurface(
     }
     despeckleGray(gray, width, height, 215);
     gray = boldenInkSoft(gray, width, height);
-    // Crisp contrast stretch while keeping smooth anti-aliased edges for LSTM OCR
     for (let i = 0; i < totalPixels; i++) {
       const norm = gray[i] / 255;
       if (norm >= 0.86) gray[i] = 255;
@@ -218,20 +281,8 @@ async function preprocessSurface(
     }
   }
 
-  for (let i = 0; i < totalPixels; i++) {
-    const p = i * 4;
-    const v = gray[i];
-    d[p] = v;
-    d[p + 1] = v;
-    d[p + 2] = v;
-    d[p + 3] = 255;
-  }
-  ctx.putImageData(imageData, 0, 0);
-
-  return {
-    dataUrl: canvas.toDataURL('image/png'),
-    surface: { width, height, gray },
-  };
+  const surface: GraySurface = { width, height, gray };
+  return { dataUrl: surfaceToDataUrl(surface, 0), surface };
 }
 
 export async function preprocessForLocalOcr(
@@ -244,9 +295,87 @@ export async function preprocessForLocalOcr(
 }
 
 /**
- * Finds the dominant horizontal ink cluster inside [x0..x1, y0..y1], rejecting isolated
- * right-margin dust or bleed-through specks.
+ * Splits a clean ink page into vertical columns left-to-right (e.g. Q1..20 | Q21..24)
+ * whenever separated by a blank gap >= 10% of the page width.
  */
+function splitSurfaceIntoColumns(surface: GraySurface): GraySurface[] {
+  const { width: W, height: H, gray } = surface;
+  const colInk = new Int32Array(W);
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      if (gray[row + x] < 210) colInk[x]++;
+    }
+  }
+
+  const minGap = Math.max(40, Math.round(W * 0.10));
+  const rawCols: Array<{ x0: number; x1: number; mass: number }> = [];
+  let inCol = false;
+  let cs = 0;
+  let gap = 0;
+  let mass = 0;
+
+  for (let x = 0; x < W; x++) {
+    if (colInk[x] >= 3) {
+      if (!inCol) {
+        inCol = true;
+        cs = x;
+        mass = 0;
+      }
+      mass += colInk[x];
+      gap = 0;
+    } else if (inCol) {
+      gap++;
+      if (gap >= minGap) {
+        if (mass > 220) {
+          rawCols.push({
+            x0: Math.max(0, cs - 18),
+            x1: Math.min(W - 1, x - gap + 18),
+            mass,
+          });
+        }
+        inCol = false;
+      }
+    }
+  }
+  if (inCol && mass > 220) {
+    rawCols.push({ x0: Math.max(0, cs - 18), x1: W - 1, mass });
+  }
+
+  if (rawCols.length === 0) return [surface];
+
+  // Tightly trim top/bottom & pad each column with clean white margin for Tesseract
+  return rawCols.map((c) => {
+    let minY = H;
+    let maxY = -1;
+    for (let y = 0; y < H; y++) {
+      const row = y * W;
+      for (let x = c.x0; x <= c.x1; x++) {
+        if (gray[row + x] < 215) {
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+          break;
+        }
+      }
+    }
+    if (maxY < minY) return cropSurface(surface, c.x0, 0, c.x1, H - 1);
+    const cropped = cropSurface(surface, c.x0, Math.max(0, minY - 14), c.x1, Math.min(H - 1, maxY + 14));
+    // Embed with 28px white border
+    const pad = 28;
+    const pw = cropped.width + pad * 2;
+    const ph = cropped.height + pad * 2;
+    const pGray = new Uint8Array(pw * ph);
+    pGray.fill(255);
+    for (let y = 0; y < cropped.height; y++) {
+      pGray.set(
+        cropped.gray.subarray(y * cropped.width, (y + 1) * cropped.width),
+        (y + pad) * pw + pad
+      );
+    }
+    return { width: pw, height: ph, gray: pGray };
+  });
+}
+
 function getCleanMainCluster(
   surface: GraySurface,
   x0: number,
@@ -321,9 +450,56 @@ function getCleanMainCluster(
 }
 
 /**
- * Splits a tall bounding box where Tesseract accidentally merged a "Câu X:" header
- * and its answer letter on the next line.
+ * Finds the rightmost single-letter answer bounding box inside a same-line row
+ * like "Câu 1: A", "2 A", "12B", "21 A", "24 B".
  */
+function findRightmostCharBox(surface: GraySurface, box: BBox): BBox {
+  const { width: W, height: H, gray } = surface;
+  const rx0 = Math.max(0, Math.floor(box.x0));
+  const rx1 = Math.min(W - 1, Math.ceil(box.x1));
+  const ry0 = Math.max(0, Math.floor(box.y0));
+  const ry1 = Math.min(H - 1, Math.ceil(box.y1));
+
+  const col = new Int32Array(rx1 - rx0 + 1);
+  for (let y = ry0; y <= ry1; y++) {
+    const row = y * W;
+    for (let x = rx0; x <= rx1; x++) {
+      if (gray[row + x] < 215) col[x - rx0]++;
+    }
+  }
+
+  const segs: Array<{ x0: number; x1: number; w: number }> = [];
+  let inS = false;
+  let ss = 0;
+  for (let i = 0; i < col.length; i++) {
+    if (col[i] > 1) {
+      if (!inS) {
+        inS = true;
+        ss = i;
+      }
+    } else if (inS) {
+      if (i - ss >= 5) segs.push({ x0: rx0 + ss, x1: rx0 + i - 1, w: i - ss });
+      inS = false;
+    }
+  }
+  if (inS && col.length - ss >= 5) {
+    segs.push({ x0: rx0 + ss, x1: rx1, w: col.length - ss });
+  }
+
+  if (segs.length >= 2) {
+    const last = segs[segs.length - 1];
+    if (last.w >= 10 && last.w <= 66) {
+      return { x0: last.x0, x1: last.x1, y0: ry0, y1: ry1, w: last.w, h: ry1 - ry0 };
+    }
+  }
+
+  // Fallback when touching (e.g., "13A", "20A", "7C")
+  const lw = Math.max(10, rx1 - rx0);
+  const sliceW = Math.min(Math.round(lw * 0.38), 44);
+  const sx0 = Math.max(rx0, rx1 - sliceW);
+  return { x0: sx0, x1: rx1, y0: ry0, y1: ry1, w: rx1 - sx0, h: ry1 - ry0 };
+}
+
 function splitTallLineBox(surface: GraySurface, box: BBox, medianH: number): BBox[] {
   const splitThreshold = Math.max(62, medianH * 1.48);
   if (box.h < splitThreshold) return [box];
@@ -337,9 +513,7 @@ function splitTallLineBox(surface: GraySurface, box: BBox, medianH: number): BBo
   for (let y = rStart; y <= rEnd; y++) {
     const row = y * W;
     let ink = 0;
-    for (let x = box.x0; x <= box.x1; x++) {
-      ink += 255 - gray[row + x];
-    }
+    for (let x = box.x0; x <= box.x1; x++) ink += 255 - gray[row + x];
     if (ink < bestInk) {
       bestInk = ink;
       bestY = y;
@@ -352,36 +526,25 @@ function splitTallLineBox(surface: GraySurface, box: BBox, medianH: number): BBo
   ];
 }
 
-/**
- * Crops a single handwritten answer letter from the grayscale surface, boldens slightly,
- * rescales aspect-preserving to 76px height, and adds generous white padding for PSM 10 OCR.
- */
-function renderPaddedCharCrop(surface: GraySurface, box: BBox): string {
-  const tight = getCleanMainCluster(surface, box.x0, box.y0, box.x1, box.y1, 20) || box;
-  const padSrc = 8;
-  const sx = Math.max(0, tight.x0 - padSrc);
-  const sy = Math.max(0, tight.y0 - padSrc);
-  const sw = Math.max(6, Math.min(surface.width - sx, tight.w + padSrc * 2));
-  const sh = Math.max(6, Math.min(surface.height - sy, tight.h + padSrc * 2));
+function renderPaddedCharCrop(surface: GraySurface, box: BBox, strongBold = true): string {
+  const padSrc = 7;
+  const sx = Math.max(0, Math.floor(box.x0 - padSrc));
+  const sy = Math.max(0, Math.floor(box.y0 - padSrc));
+  const ex = Math.min(surface.width - 1, Math.ceil(box.x1 + padSrc));
+  const ey = Math.min(surface.height - 1, Math.ceil(box.y1 + padSrc));
+  const sw = Math.max(6, ex - sx + 1);
+  const sh = Math.max(6, ey - sy + 1);
+
+  const cropped = cropSurface(surface, sx, sy, ex, ey);
+  const bold = strongBold ? boldenInkForSingleChar(cropped.gray, sw, sh) : boldenInkSoft(cropped.gray, sw, sh);
 
   const srcCanvas = document.createElement('canvas');
   srcCanvas.width = sw;
   srcCanvas.height = sh;
   const sCtx = srcCanvas.getContext('2d')!;
   const imgData = sCtx.createImageData(sw, sh);
-
-  // Extract grayscale crop & mildly bolden strokes to close tiny gaps
-  const cropGray = new Uint8Array(sw * sh);
-  for (let y = 0; y < sh; y++) {
-    const sRow = (sy + y) * surface.width;
-    const dRow = y * sw;
-    for (let x = 0; x < sw; x++) {
-      cropGray[dRow + x] = surface.gray[sRow + sx + x];
-    }
-  }
-  const bold = boldenInkSoft(cropGray, sw, sh);
   for (let i = 0; i < sw * sh; i++) {
-    const v = bold[i] < 205 ? bold[i] : 255;
+    const v = bold[i] < 210 ? bold[i] : 255;
     const p = i * 4;
     imgData.data[p] = v;
     imgData.data[p + 1] = v;
@@ -390,10 +553,10 @@ function renderPaddedCharCrop(surface: GraySurface, box: BBox): string {
   }
   sCtx.putImageData(imgData, 0, 0);
 
-  const targetH = 76;
+  const targetH = 80;
   const scale = targetH / sh;
   const drawW = Math.max(8, Math.round(sw * scale));
-  const border = 28;
+  const border = 30;
 
   const outCanvas = document.createElement('canvas');
   outCanvas.width = drawW + border * 2;
@@ -408,15 +571,20 @@ function renderPaddedCharCrop(surface: GraySurface, box: BBox): string {
   return outCanvas.toDataURL('image/png');
 }
 
-function guessOptionFromText(raw: string): string {
-  const s = raw.trim().toUpperCase().replace(/[^A-Z0-9()<>@[\]]/g, '');
-  if (!s) return '';
-  const ch = s[0];
-  if (ch === 'A' || ch === 'B' || ch === 'C' || ch === 'D') return ch;
-  if (ch === '4' || ch === '@') return 'A';
-  if (ch === '8' || ch === 'P' || ch === 'N') return 'B';
-  if (ch === '(' || ch === '<' || ch === '[' || ch === 'G') return 'C';
-  if (ch === '0' || ch === 'O') return 'D';
+/**
+ * Maps single-character OCR fallback predictions (when strict ABCD whitelist returned empty
+ * on open-loop handwritten B or angled A/C/D).
+ */
+function mapSingleCharGuess(raw: string): string {
+  const c = (raw || '').trim().toUpperCase().replace(/\s+/g, '');
+  if (!c) return '';
+  for (const ch of c) {
+    if (ch === 'A' || ch === 'B' || ch === 'C' || ch === 'D') return ch;
+    if ('4@HK'.includes(ch)) return 'A';
+    if ('8PR3E)]}'.includes(ch)) return 'B';
+    if ('([<G'.includes(ch)) return 'C';
+    if ('0O'.includes(ch)) return 'D';
+  }
   return '';
 }
 
@@ -438,26 +606,52 @@ function isEssayHeadingLine(text: string): boolean {
   return /\btu\s*luan\b/.test(norm) || /^ii\s*[.,:]/.test(norm) || /\bphan\s*ii\b/.test(norm);
 }
 
-/**
- * Extracts single-letter MCQ answers when written in alternating 2-line format:
- *   Câu 1:
- *   A
- *   Câu 2:
- *   C
- * Stops automatically upon hitting "II. Tự luận" / essay heading.
- */
-async function tryExtractAlternatingLines(
+function isMetadataHeaderLine(text: string): boolean {
+  const norm = text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  return /\b(ho\s*va?\s*ten|truong|lop\b|mon\b|sbd|thcs|thpt|kiem\s*tra)\b/.test(norm);
+}
+
+async function recognizeSingleAnswerLetter(
   worker: Worker,
   surface: GraySurface,
-  blocks: unknown[] | null | undefined,
-  maxExpectedOnPage: number
-): Promise<{ answers: string[]; matched: boolean; logLines: string[] }> {
-  if (!Array.isArray(blocks) || blocks.length === 0) {
-    return { answers: [], matched: false, logLines: [] };
+  box: BBox,
+  fallbackText = ''
+): Promise<string> {
+  const cropUrl = renderPaddedCharCrop(surface, box, true);
+
+  // Pass 1: strict single-character ABCD mode (highest precision, zero digit confusion)
+  await worker.setParameters({
+    tessedit_pageseg_mode: '10' as never,
+    tessedit_char_whitelist: 'ABCD',
+  });
+  const r1 = await worker.recognize(cropUrl);
+  let ch = (r1.data.text || '').trim().toUpperCase().replace(/[^ABCD]/g, '')[0] || '';
+
+  // Pass 2: open single-character mode with shape-aware mapping (catches handwritten B -> 3/8/P/R/)/])
+  if (!ch) {
+    await worker.setParameters({
+      tessedit_pageseg_mode: '10' as never,
+      tessedit_char_whitelist: '',
+    });
+    const r2 = await worker.recognize(cropUrl);
+    ch = mapSingleCharGuess(r2.data.text || '');
   }
 
-  const rawLines: Array<{ text: string; box: BBox }> = [];
-  for (const block of blocks as Array<{ paragraphs?: Array<{ lines?: Array<{ text?: string; bbox?: { x0: number; y0: number; x1: number; y1: number } }> }> }>) {
+  // Pass 3: full-line tail fallback
+  if (!ch && fallbackText) {
+    ch = mapSingleCharGuess(fallbackText.slice(-2));
+  }
+
+  return ch;
+}
+
+function flattenLines(blocks: unknown[] | null | undefined, surface: GraySurface): Array<{ text: string; box: BBox }> {
+  const out: Array<{ text: string; box: BBox }> = [];
+  if (!Array.isArray(blocks)) return out;
+  for (const block of blocks as TesseractBlockNode[]) {
     for (const para of block.paragraphs || []) {
       for (const line of para.lines || []) {
         const text = (line.text || '').trim();
@@ -465,135 +659,144 @@ async function tryExtractAlternatingLines(
         if (!text || !b) continue;
         const clean = getCleanMainCluster(surface, b.x0, b.y0, b.x1, b.y1, 46);
         if (!clean || clean.h < 12) continue;
-        rawLines.push({ text, box: clean });
+        out.push({ text, box: clean });
       }
     }
   }
+  return out;
+}
 
-  if (rawLines.length < 4) return { answers: [], matched: false, logLines: [] };
+/**
+ * Extracts single-letter MCQ answers from ONE clean ink column.
+ * Automatically picks:
+ *  - Alternating 2-line mode ("Câu 1:\nA\nCâu 2:\nC...")
+ *  - Compact same-line mode ("Câu 1: A", "2 A", "12B", "21 A", "24 B")
+ */
+async function extractColumnAnswers(
+  worker: Worker,
+  colSurface: GraySurface,
+  maxExpected: number
+): Promise<{ answers: string[]; matched: boolean; modeLabel: string; rawText: string }> {
+  await worker.setParameters({
+    tessedit_pageseg_mode: '6' as never,
+    tessedit_char_whitelist: '',
+  });
+  const colUrl = surfaceToDataUrl(colSurface, 0);
+  const res = await worker.recognize(colUrl, {}, { blocks: true });
+  const rawText = res.data?.text || '';
+  const rawLines = flattenLines(res.data?.blocks, colSurface);
+
+  if (rawLines.length < 2) {
+    return { answers: [], matched: false, modeLabel: 'empty', rawText };
+  }
 
   const heights = rawLines.map((l) => l.box.h).sort((a, b) => a - b);
-  const medianH = heights[Math.floor(heights.length * 0.45)] || 42;
+  const medianH = heights[Math.floor(heights.length * 0.45)] || 40;
 
   const boxes: BBox[] = [];
   for (const l of rawLines) {
-    const splits = splitTallLineBox(surface, l.box, medianH);
+    const splits = splitTallLineBox(colSurface, l.box, medianH);
     for (const sp of splits) {
-      const tight = getCleanMainCluster(surface, sp.x0, sp.y0, sp.x1, sp.y1, 40);
+      const tight = getCleanMainCluster(colSurface, sp.x0, sp.y0, sp.x1, sp.y1, 40);
       if (tight && tight.h >= 12) {
         boxes.push({ ...tight, text: splits.length === 1 ? l.text : '' });
       }
     }
   }
 
-  // Stop at wide essay heading (e.g. "II, Tự luận:") after initial MCQ rows
-  const cutBoxes: BBox[] = [];
-  const headerCandidateWidths = boxes.map((b) => b.w).sort((a, b) => a - b);
-  const typicalHeaderW = headerCandidateWidths[Math.floor(headerCandidateWidths.length * 0.72)] || 160;
+  // Filter out top metadata lines (Họ tên, Lớp, SBD...) and stop at essay heading ("II. Tự luận")
+  const filtered: BBox[] = [];
+  const wSorted = boxes.map((b) => b.w).sort((a, b) => a - b);
+  const typicalHeaderW = wSorted[Math.floor(wSorted.length * 0.72)] || 150;
   for (let i = 0; i < boxes.length; i++) {
     const b = boxes[i];
-    if (i >= 4 && ((b.text && isEssayHeadingLine(b.text)) || b.w > typicalHeaderW * 1.28)) {
+    if (filtered.length === 0 && b.text && isMetadataHeaderLine(b.text)) continue;
+    if (
+      filtered.length >= 3 &&
+      ((b.text && isEssayHeadingLine(b.text)) || (b.w > typicalHeaderW * 1.32 && boxes.length >= 6))
+    ) {
       break;
     }
-    cutBoxes.push(b);
+    filtered.push(b);
   }
 
-  if (cutBoxes.length < 4) return { answers: [], matched: false, logLines: [] };
+  if (filtered.length < 2) {
+    return { answers: [], matched: false, modeLabel: 'few', rawText };
+  }
 
-  // Check if at least 3 rows are narrow standalone single-letter answers under wider headers
-  const narrowCutoff = Math.max(82, typicalHeaderW * 0.56);
-  const isNarrowFlags = cutBoxes.map((b) => b.w < narrowCutoff);
+  // Check if this column uses alternating 2-line layout ("Câu 1:\nA")
+  const narrowCutoff = Math.max(76, typicalHeaderW * 0.56);
+  const isNarrow = filtered.map((b) => b.w < narrowCutoff);
   let narrowCount = 0;
-  let alternatingTransitions = 0;
-  for (let i = 0; i < isNarrowFlags.length; i++) {
-    if (isNarrowFlags[i]) narrowCount++;
-    if (i > 0 && isNarrowFlags[i] !== isNarrowFlags[i - 1]) alternatingTransitions++;
+  let transitions = 0;
+  for (let i = 0; i < isNarrow.length; i++) {
+    if (isNarrow[i]) narrowCount++;
+    if (i > 0 && isNarrow[i] !== isNarrow[i - 1]) transitions++;
   }
 
-  if (narrowCount < 3 || alternatingTransitions < 3) {
-    return { answers: [], matched: false, logLines: [] };
-  }
+  const isAlternating = filtered.length >= 4 && narrowCount >= 3 && transitions >= 3;
 
-  // Select answer boxes: prefer strict narrow boxes paired after a wide header;
-  // also catch an answer row whose stray dot pushed its width slightly above narrowCutoff
-  // when positioned strictly between two wide headers (e.g., Q9 "A" in real photo).
-  const answerBoxes: BBox[] = [];
-  for (let i = 0; i < cutBoxes.length; i++) {
-    const prevWide = i > 0 && !isNarrowFlags[i - 1];
-    const nextWide = i === cutBoxes.length - 1 || !isNarrowFlags[i + 1];
-    const box = cutBoxes[i];
-    const tightBox = getCleanMainCluster(surface, box.x0, box.y0, box.x1, box.y1, 20) || box;
-
-    if (tightBox.w < narrowCutoff && (prevWide || answerBoxes.length === 0 || i > 0)) {
-      answerBoxes.push(tightBox);
-    } else if (prevWide && nextWide && tightBox.w < typicalHeaderW * 0.72) {
-      answerBoxes.push(tightBox);
+  if (isAlternating) {
+    const answerBoxes: BBox[] = [];
+    for (let i = 0; i < filtered.length; i++) {
+      const prevWide = i > 0 && !isNarrow[i - 1];
+      const nextWide = i === filtered.length - 1 || !isNarrow[i + 1];
+      const tight =
+        getCleanMainCluster(colSurface, filtered[i].x0, filtered[i].y0, filtered[i].x1, filtered[i].y1, 20) ||
+        filtered[i];
+      if (tight.w < narrowCutoff && (prevWide || answerBoxes.length === 0 || i > 0)) {
+        answerBoxes.push(tight);
+      } else if (prevWide && nextWide && tight.w < typicalHeaderW * 0.72) {
+        answerBoxes.push(tight);
+      }
     }
-  }
 
-  // Fallback: if alternating count matches nearly even pairs, take every odd index (1, 3, 5, ...)
-  if (
-    cutBoxes.length >= 6 &&
-    cutBoxes.length % 2 === 0 &&
-    !isNarrowFlags[0] &&
-    isNarrowFlags[1] &&
-    answerBoxes.length < cutBoxes.length / 2
-  ) {
-    answerBoxes.length = 0;
-    for (let i = 1; i < cutBoxes.length; i += 2) {
-      const b = cutBoxes[i];
-      const tight = getCleanMainCluster(surface, b.x0, b.y0, b.x1, b.y1, 20) || b;
-      answerBoxes.push(tight);
+    if (
+      filtered.length >= 6 &&
+      filtered.length % 2 === 0 &&
+      !isNarrow[0] &&
+      isNarrow[1] &&
+      answerBoxes.length < filtered.length / 2
+    ) {
+      answerBoxes.length = 0;
+      for (let i = 1; i < filtered.length; i += 2) {
+        const b = filtered[i];
+        answerBoxes.push(getCleanMainCluster(colSurface, b.x0, b.y0, b.x1, b.y1, 20) || b);
+      }
     }
+
+    const targets = answerBoxes.slice(0, Math.max(1, maxExpected));
+    const answers: string[] = [];
+    for (const b of targets) {
+      answers.push(await recognizeSingleAnswerLetter(worker, colSurface, b, b.text || ''));
+    }
+
+    return { answers, matched: answers.length >= 2, modeLabel: '2-dòng', rawText };
   }
 
-  const finalBoxes = answerBoxes.slice(0, Math.max(1, maxExpectedOnPage));
+  // Otherwise: compact same-line column ("Câu 1: A", "2 A", "12B", "21 A", "24 B")
+  const targets = filtered.slice(0, Math.max(1, maxExpected));
   const answers: string[] = [];
-  const logLines: string[] = [];
-
-  for (let i = 0; i < finalBoxes.length; i++) {
-    const b = finalBoxes[i];
-    const cropUrl = renderPaddedCharCrop(surface, b);
-
-    await worker.setParameters({
-      tessedit_pageseg_mode: '10' as never,
-      tessedit_char_whitelist: 'ABCD',
-    });
-    const r1 = await worker.recognize(cropUrl);
-    let ch = (r1.data.text || '').trim().toUpperCase().replace(/[^ABCD]/g, '')[0] || '';
-
-    if (!ch) {
-      await worker.setParameters({
-        tessedit_pageseg_mode: '8' as never,
-        tessedit_char_whitelist: 'ABCD',
-      });
-      const r2 = await worker.recognize(cropUrl);
-      ch = (r2.data.text || '').trim().toUpperCase().replace(/[^ABCD]/g, '')[0] || '';
-    }
-
-    if (!ch && b.text) {
-      ch = guessOptionFromText(b.text);
-    }
-
-    answers.push(ch || '');
-    logLines.push(`Dòng ${i + 1}: ${ch || '?'}`);
+  for (const b of targets) {
+    const charBox = findRightmostCharBox(colSurface, b);
+    answers.push(await recognizeSingleAnswerLetter(worker, colSurface, charBox, b.text || ''));
   }
 
-  // Restore full-page mode for subsequent pages
-  await worker.setParameters({
-    tessedit_pageseg_mode: '6' as never,
-    tessedit_char_whitelist: '',
-  });
-
-  return { answers, matched: answers.length >= 3, logLines };
+  const validCount = answers.filter(Boolean).length;
+  return {
+    answers,
+    matched: validCount >= Math.min(2, targets.length),
+    modeLabel: 'cùng-dòng',
+    rawText,
+  };
 }
 
 /**
- * Extracts Vietnamese handwritten/printed MCQ answers from raw Tesseract OCR text.
- * Supports BOTH:
- *  - Same-line: "Câu 1: A", "1. B", "1) C"
- *  - Two-line: "Câu 1:" on one line and standalone "A" on the next line
- * Stops automatically upon hitting "II. Tự luận" / essay heading.
+ * Text-based fallback parser supporting:
+ *  - "Câu 1: A", "1. B", "1) C"
+ *  - "2 A", "21 A" (whitespace only, no punctuation!)
+ *  - Two-line "Câu 1:" followed by standalone "A"
+ * Stops automatically upon hitting "II. Tự luận".
  */
 export function parseOcrAnswersFromText(
   rawText: string,
@@ -633,23 +836,21 @@ export function parseOcrAnswersFromText(
 
   const cauSameLineRegex =
     /(?:[CEGL][aâăàuư]{1,3}|c[au]{1,2}|c)\s*([0-9lI|OoS]{1,3})\s*[:.;=\-)\]]*\s*([ABCD48@(<])\b/gi;
-  const numOptRegex = /(?:^|\s)([0-9lI|]{1,2})\s*[:.;=\-)\]]+\s*([ABCD48@(<])(?=\s|$|[.,;])/gi;
-  const headerOnlyRegex =
-    /(?:[CEGL(][aâăàuưi]{1,4}|cau|c)\s*([0-9lI|OoS]{1,3})\s*[:.;=\-)]*$/i;
+  const numOptPunctRegex = /(?:^|\s)([0-9lI|]{1,2})\s*[:.;=\-)\]]+\s*([ABCD48@(<])(?=\s|$|[.,;])/gi;
+  const numOptSpaceRegex = /^([0-9lI|]{1,2})\s*([ABCD48@(<])\s*$/i;
+  const headerOnlyRegex = /(?:[CEGL(][aâăàuưi]{1,4}|cau|c)\s*([0-9lI|OoS]{1,3})\s*[:.;=\-)]*$/i;
   const standaloneOptRegex = /^[ABCD48@(<[\]]{1}[.,:;_\-\s]*$/i;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (mcqMap.size >= 3 && isEssayHeadingLine(line)) {
-      break;
-    }
+    if (mcqMap.size >= 3 && isEssayHeadingLine(line)) break;
 
     let matchedAny = false;
     cauSameLineRegex.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = cauSameLineRegex.exec(line)) !== null) {
       const q = normalizeQuestionDigits(m[1]);
-      const opt = guessOptionFromText(m[2]);
+      const opt = mapSingleCharGuess(m[2]);
       if (q >= 1 && q <= maxQ && opt) {
         mcqMap.set(q, opt);
         matchedAny = true;
@@ -657,10 +858,10 @@ export function parseOcrAnswersFromText(
     }
 
     if (!matchedAny) {
-      numOptRegex.lastIndex = 0;
-      while ((m = numOptRegex.exec(line)) !== null) {
+      numOptPunctRegex.lastIndex = 0;
+      while ((m = numOptPunctRegex.exec(line)) !== null) {
         const q = normalizeQuestionDigits(m[1]);
-        const opt = guessOptionFromText(m[2]);
+        const opt = mapSingleCharGuess(m[2]);
         if (q >= 1 && q <= maxQ && opt && !mcqMap.has(q)) {
           mcqMap.set(q, opt);
           matchedAny = true;
@@ -668,12 +869,23 @@ export function parseOcrAnswersFromText(
       }
     }
 
-    // Two-line fallback: "Câu 1:" followed on the next line by standalone "A"
+    if (!matchedAny) {
+      const sm = line.match(numOptSpaceRegex);
+      if (sm) {
+        const q = normalizeQuestionDigits(sm[1]);
+        const opt = mapSingleCharGuess(sm[2]);
+        if (q >= 1 && q <= maxQ && opt && !mcqMap.has(q)) {
+          mcqMap.set(q, opt);
+          matchedAny = true;
+        }
+      }
+    }
+
     if (!matchedAny && i + 1 < lines.length) {
       const hm = line.match(headerOnlyRegex);
       if (hm && standaloneOptRegex.test(lines[i + 1])) {
         const q = normalizeQuestionDigits(hm[1]);
-        const opt = guessOptionFromText(lines[i + 1]);
+        const opt = mapSingleCharGuess(lines[i + 1]);
         if (q >= 1 && q <= maxQ && opt && !mcqMap.has(q)) {
           mcqMap.set(q, opt);
           i++;
@@ -725,7 +937,8 @@ export async function runLocalOcrOnImages(params: {
 
   const rawTextParts: string[] = [];
   const sequentialAnswers: string[] = [];
-  let usedAlternatingMode = false;
+  const modeTags = new Set<string>();
+  let usedColumnOcr = false;
   let firstFilteredUrl = '';
 
   for (let i = 0; i < params.images.length; i++) {
@@ -738,36 +951,49 @@ export async function runLocalOcrOnImages(params: {
     const { dataUrl, surface } = await preprocessSurface(srcUrl, filterMode, blueSensitivity);
     if (i === 0) firstFilteredUrl = dataUrl;
 
-    await worker.setParameters({
-      tessedit_pageseg_mode: '6' as never,
-      tessedit_char_whitelist: '',
-    });
-    const res = await worker.recognize(dataUrl, {}, { blocks: true });
-    if (res.data?.text) rawTextParts.push(res.data.text);
+    // Split page into clean vertical columns (handles both 1-column & 2+ column layouts!)
+    const columns = splitSurfaceIntoColumns(surface);
+    if (columns.length > 1) {
+      rawTextParts.push(`--- Trang ${i + 1}: phát hiện ${columns.length} cột ---`);
+    }
 
-    // Try high-accuracy alternating 2-line extractor ("Câu 1:\nA")
-    params.onProgress?.(
-      Math.round(((i + 0.5) / params.images.length) * 100),
-      `Đang nhận diện từng đáp án trang ${i + 1}/${params.images.length}...`
-    );
-    const remainingQ = Math.max(1, maxQ - sequentialAnswers.length);
-    const alt = await tryExtractAlternatingLines(worker, surface, res.data?.blocks, remainingQ);
+    for (let ci = 0; ci < columns.length; ci++) {
+      const remainingQ = Math.max(1, maxQ - sequentialAnswers.length);
+      if (sequentialAnswers.length >= maxQ) break;
 
-    if (alt.matched) {
-      usedAlternatingMode = true;
-      sequentialAnswers.push(...alt.answers);
-      rawTextParts.push(
-        `--- Kết quả tách dòng trang ${i + 1} ---\n` +
-          alt.answers
-            .map((a, idx) => `Câu ${sequentialAnswers.length - alt.answers.length + idx + 1}: ${a || '?'}`)
-            .join('\n')
+      const prog = Math.round(((i + (ci + 0.5) / columns.length) / params.images.length) * 100);
+      params.onProgress?.(
+        prog,
+        columns.length > 1
+          ? `Đang đọc trang ${i + 1} · cột ${ci + 1}/${columns.length}...`
+          : `Đang nhận diện từng đáp án trang ${i + 1}/${params.images.length}...`
       );
+
+      const colRes = await extractColumnAnswers(worker, columns[ci], remainingQ);
+      if (colRes.rawText.trim()) rawTextParts.push(colRes.rawText.trim());
+
+      if (colRes.matched) {
+        usedColumnOcr = true;
+        modeTags.add(colRes.modeLabel);
+        const startQ = sequentialAnswers.length + 1;
+        sequentialAnswers.push(...colRes.answers);
+        rawTextParts.push(
+          `[Tách ${colRes.modeLabel} · Cột ${ci + 1}]\n` +
+            colRes.answers.map((a, idx) => `Câu ${startQ + idx}: ${a || '?'}`).join('\n')
+        );
+      }
     }
   }
 
+  // Restore default mode cleanly for any subsequent call
+  await worker.setParameters({
+    tessedit_pageseg_mode: '6' as never,
+    tessedit_char_whitelist: '',
+  });
+
   const rawText = rawTextParts.join('\n');
 
-  if (usedAlternatingMode && sequentialAnswers.length >= 3) {
+  if (usedColumnOcr && sequentialAnswers.length >= 2) {
     const mcq: Array<{ q: number; a: string }> = [];
     const uncertain: string[] = [];
     let detectedCount = 0;
@@ -779,6 +1005,7 @@ export async function runLocalOcrOnImages(params: {
       else uncertain.push(`M${q}`);
     }
 
+    const tagText = Array.from(modeTags).join('/');
     return {
       parsed: {
         studentName: '',
@@ -791,8 +1018,8 @@ export async function runLocalOcrOnImages(params: {
         uncertain,
         confidenceNote:
           uncertain.length > 0
-            ? `OCR tách dòng (0 token) đọc được ${detectedCount}/${maxQ} câu — vui lòng rà soát câu thiếu/mờ`
-            : `OCR tách dòng (0 token) đọc đủ ${detectedCount}/${maxQ} câu`,
+            ? `OCR ${tagText} (0 token) đọc được ${detectedCount}/${maxQ} câu — vui lòng rà soát câu thiếu`
+            : `OCR ${tagText} (0 token) đọc đủ ${detectedCount}/${maxQ} câu`,
       },
       rawText,
       filteredDataUrl: firstFilteredUrl,

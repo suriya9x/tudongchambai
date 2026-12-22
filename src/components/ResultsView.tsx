@@ -66,6 +66,11 @@ export function ResultsView({
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState('');
 
+  // In-app Delete Confirmation
+  const [deleteTarget, setDeleteTarget] = useState<GradingResultData | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
+
   const activeClass = classes.find((c) => c.id === selectedClassId);
 
   const filtered = useMemo(() => {
@@ -226,6 +231,29 @@ export function ResultsView({
       }
     } finally {
       setSavingEdit(false);
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    setDeleteError('');
+    try {
+      await onDeleteResult(deleteTarget.id);
+      if (editing?.id === deleteTarget.id) {
+        setEditing(null);
+      }
+      setDeleteTarget(null);
+    } catch (err) {
+      console.error('[ResultsView] Delete failed:', err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      if (rawMsg.includes('Missing or insufficient permissions')) {
+        setDeleteError('Không có quyền xóa kết quả này. Vui lòng đăng nhập lại và thử lại.');
+      } else {
+        setDeleteError(`Xóa không thành công: ${rawMsg.slice(0, 160)}`);
+      }
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -472,10 +500,12 @@ export function ResultsView({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          onDeleteResult(r.id);
+                          setDeleteError('');
+                          setDeleteTarget(r);
                         }}
-                        title="Xóa bài"
-                        className="p-1.5 text-slate-400 hover:text-rose-700 rounded cursor-pointer"
+                        title={`Xóa kết quả của ${r.studentName}`}
+                        aria-label={`Xóa kết quả của ${r.studentName}`}
+                        className="p-1.5 text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded transition-colors cursor-pointer"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -492,46 +522,57 @@ export function ResultsView({
             {filtered.map((r) => {
               const mcqCorrectStr = formatWrongMcqCorrectKeys(r);
               return (
-              <button
-                key={r.id}
-                type="button"
-                onClick={() => openEditor(r)}
-                className="w-full text-left px-4 py-3.5 flex items-center gap-3 active:bg-slate-50 min-h-[64px] cursor-pointer"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <p className="text-sm font-semibold text-slate-900 truncate">
-                      {r.studentName}
+                <div
+                  key={r.id}
+                  onClick={() => openEditor(r)}
+                  className="w-full text-left px-4 py-3.5 flex items-center gap-2.5 active:bg-slate-50 min-h-[64px] cursor-pointer"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <p className="text-sm font-semibold text-slate-900 truncate">
+                        {r.studentName}
+                      </p>
+                      {r.needsReview && (
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                      {r.studentCode ? `SBD ${r.studentCode} · ` : ''}Mã {r.examCode} ·{' '}
+                      {r.wrongList.length > 0 ? `Sai ${r.wrongList.length} câu` : 'Đúng hết'}
                     </p>
-                    {r.needsReview && (
-                      <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                    {r.wrongList.length > 0 && (
+                      <p className="text-xs text-rose-700 mt-0.5 truncate">
+                        Sai: {r.wrongList.join(', ')}
+                      </p>
+                    )}
+                    {mcqCorrectStr && (
+                      <p className="text-xs font-mono text-teal-800 mt-0.5 truncate">
+                        Đáp án TN đúng: {mcqCorrectStr}
+                      </p>
                     )}
                   </div>
-                  <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                    {r.studentCode ? `SBD ${r.studentCode} · ` : ''}Mã {r.examCode} ·{' '}
-                    {r.wrongList.length > 0 ? `Sai ${r.wrongList.length} câu` : 'Đúng hết'}
-                  </p>
-                  {r.wrongList.length > 0 && (
-                    <p className="text-xs text-rose-700 mt-0.5 truncate">
-                      Sai: {r.wrongList.join(', ')}
+                  <div className="text-right shrink-0">
+                    <p className="text-lg font-mono font-bold text-slate-900 tabular-nums">
+                      {r.totalScore.toFixed(2)}
                     </p>
-                  )}
-                  {mcqCorrectStr && (
-                    <p className="text-xs font-mono text-teal-800 mt-0.5 truncate">
-                      Đáp án TN đúng: {mcqCorrectStr}
+                    <p className="text-[11px] text-slate-500">
+                      {classifyScore(r.totalScore, r.maxScore)}
                     </p>
-                  )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setDeleteError('');
+                      setDeleteTarget(r);
+                    }}
+                    aria-label={`Xóa kết quả của ${r.studentName}`}
+                    className="p-2.5 text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded-lg shrink-0 min-w-[40px] min-h-[40px] flex items-center justify-center cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                  <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
                 </div>
-                <div className="text-right shrink-0">
-                  <p className="text-lg font-mono font-bold text-slate-900 tabular-nums">
-                    {r.totalScore.toFixed(2)}
-                  </p>
-                  <p className="text-[11px] text-slate-500">
-                    {classifyScore(r.totalScore, r.maxScore)}
-                  </p>
-                </div>
-                <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-              </button>
               );
             })}
           </div>
@@ -709,22 +750,89 @@ export function ResultsView({
               </label>
             </div>
 
-            <div className="flex items-center justify-end gap-2 px-5 py-3.5 border-t border-slate-200 bg-slate-50">
+            <div className="flex items-center justify-between gap-2 px-5 py-3.5 border-t border-slate-200 bg-slate-50">
               <button
                 type="button"
-                onClick={() => setEditing(null)}
-                className="px-4 py-2 text-sm text-slate-700 border border-slate-300 bg-white rounded-lg hover:bg-slate-50 min-h-[40px] cursor-pointer"
+                onClick={() => {
+                  setDeleteError('');
+                  setDeleteTarget(editing);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-lg hover:bg-rose-100 min-h-[40px] cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>Xóa bài</span>
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditing(null)}
+                  className="px-4 py-2 text-sm text-slate-700 border border-slate-300 bg-white rounded-lg hover:bg-slate-50 min-h-[40px] cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveEdit}
+                  disabled={savingEdit}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 disabled:opacity-60 min-h-[40px] cursor-pointer"
+                >
+                  <Save className="w-4 h-4" />
+                  <span>{savingEdit ? 'Đang lưu...' : 'Lưu & tính lại điểm'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => {
+            if (!deleting) setDeleteTarget(null);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white rounded-xl border border-slate-200 p-5 space-y-4 shadow-xl"
+          >
+            <div className="space-y-1.5">
+              <h3 className="text-base font-semibold text-slate-900">
+                Xác nhận xóa kết quả học sinh
+              </h3>
+              <p className="text-sm text-slate-600">
+                Bạn có chắc muốn xóa bài chấm của{' '}
+                <strong className="text-slate-900">{deleteTarget.studentName}</strong>
+                {deleteTarget.studentCode ? ` (SBD ${deleteTarget.studentCode})` : ''} —{' '}
+                <span className="font-mono font-semibold text-slate-900">
+                  {deleteTarget.totalScore.toFixed(2)}/{deleteTarget.maxScore}đ
+                </span>
+                ? Thao tác này không thể hoàn tác.
+              </p>
+            </div>
+            {deleteError && (
+              <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                {deleteError}
+              </p>
+            )}
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 text-sm text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 min-h-[40px] cursor-pointer"
               >
                 Hủy
               </button>
               <button
                 type="button"
-                onClick={handleSaveEdit}
-                disabled={savingEdit}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 disabled:opacity-60 min-h-[40px] cursor-pointer"
+                disabled={deleting}
+                onClick={handleConfirmDelete}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-rose-700 rounded-lg hover:bg-rose-800 disabled:opacity-60 min-h-[40px] cursor-pointer"
               >
-                <Save className="w-4 h-4" />
-                <span>{savingEdit ? 'Đang lưu...' : 'Lưu & tính lại điểm'}</span>
+                <Trash2 className="w-4 h-4" />
+                <span>{deleting ? 'Đang xóa...' : 'Xóa kết quả'}</span>
               </button>
             </div>
           </div>
