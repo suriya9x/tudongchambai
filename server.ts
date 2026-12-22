@@ -391,52 +391,57 @@ async function runWithProviderFallback(params: {
 
     for (const candidate of geminiModels) {
       try {
-        const stream = await ai.interactions.create({
-          model: candidate.model,
-          system_instruction:
-            'Bạn là chuyên gia OMR/OCR phiếu thi và giấy thi viết tay Việt Nam. Bỏ qua chữ thấm mực ngược từ mặt sau. Chỉ xuất JSON chuẩn theo schema.',
-          input: inputBlocks,
-          generation_config: { thinking_level: candidate.thinking },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: getResponseSchema(),
-          },
-          stream: true,
-          store: false,
-        });
+        const timeoutErr = new Error('DEADLINE_EXCEEDED: provider timed out');
+        const result = await Promise.race([
+          (async () => {
+            const stream = await ai.interactions.create({
+              model: candidate.model,
+              system_instruction:
+                'Bạn là chuyên gia OMR/OCR phiếu thi và giấy thi viết tay Việt Nam. Bỏ qua chữ thấm mực ngược từ mặt sau. Chỉ xuất JSON chuẩn theo schema.',
+              input: inputBlocks,
+              generation_config: { thinking_level: candidate.thinking },
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: getResponseSchema(),
+              },
+              stream: true,
+              store: false,
+            });
 
-        let accumulated = '';
-        let usage: { inputTokens?: number; outputTokens?: number } = {};
-        let lastTick = 0;
+            let accumulated = '';
+            let usage: { inputTokens?: number; outputTokens?: number } = {};
+            let lastTick = 0;
 
-        for await (const event of stream) {
-          if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
-            accumulated += event.delta.text;
-            const now = Date.now();
-            if (now - lastTick > 600) {
-              lastTick = now;
-              params.onProgress?.();
+            for await (const event of stream) {
+              if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+                accumulated += event.delta.text;
+                const now = Date.now();
+                if (now - lastTick > 600) {
+                  lastTick = now;
+                  params.onProgress?.();
+                }
+              } else if (event.event_type === 'interaction.completed') {
+                usage = extractUsage(event.interaction);
+              }
             }
-          } else if (event.event_type === 'interaction.completed') {
-            usage = extractUsage(event.interaction);
-          }
-        }
 
-        const cleaned = cleanJsonText(accumulated);
-        if (!cleaned) throw new Error('EMPTY_MODEL_OUTPUT');
-        const parsed = sanitizeParsedResult(JSON.parse(cleaned) as Record<string, unknown>);
-        return { data: parsed, usage, provider: candidate.model };
+            const cleaned = cleanJsonText(accumulated);
+            if (!cleaned) throw new Error('EMPTY_MODEL_OUTPUT');
+            const parsed = sanitizeParsedResult(JSON.parse(cleaned) as Record<string, unknown>);
+            return { data: parsed, usage, provider: candidate.model };
+          })(),
+          new Promise<never>((_, reject) => setTimeout(() => reject(timeoutErr), 18_000)),
+        ]);
+        return result;
       } catch (err) {
         lastError = err;
         console.warn(`[grade-sheet] ${candidate.model} failed:`, err instanceof Error ? err.message : err);
-        if (!isRateLimitError(err)) {
-          // Only keep falling through to secondary model/providers if rate-limited or empty
-          if (candidate.model === 'gemini-helium' && String(err).includes('EMPTY_MODEL_OUTPUT')) {
-            continue;
-          }
-          break;
+        const msg = String(err);
+        if (isRateLimitError(err) || msg.includes('DEADLINE_EXCEEDED') || msg.includes('EMPTY_MODEL_OUTPUT')) {
+          continue;
         }
+        break;
       }
     }
   }

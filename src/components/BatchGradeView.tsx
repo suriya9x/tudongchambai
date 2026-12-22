@@ -12,6 +12,11 @@ import {
   ArrowLeft,
   ArrowRight,
   RotateCcw,
+  Cpu,
+  Cloud,
+  Eye,
+  EyeOff,
+  RefreshCw,
 } from 'lucide-react';
 import {
   BatchQueueItem,
@@ -20,6 +25,7 @@ import {
   ExamWithVersions,
   GradingResultData,
   ParsedAiSheet,
+  StudentAnswersMap,
 } from '../types';
 import {
   compressExamImage,
@@ -33,9 +39,27 @@ import {
   formatWrongMcqCorrectKeys,
   mergeParsedAiSheets,
 } from '../lib/gradingEngine';
+import { OcrFilterMode, runLocalOcrOnImages } from '../lib/localOcr';
 import { makeSafeId } from '../lib/firebase';
 
 const MAX_MULTI_PAGE_BASE64_BYTES = 2_600_000;
+
+type GradingEngine = 'local_ocr' | 'ai';
+
+const OCR_FILTER_META: Record<OcrFilterMode, { label: string; desc: string }> = {
+  blue_ink: {
+    label: 'Lọc mực xanh (chống thấm)',
+    desc: 'Giữ nét bút bi xanh/tím than, xóa sạch chữ hằn xám từ mặt sau & dòng kẻ mờ.',
+  },
+  adaptive_dark: {
+    label: 'Mực đen / bút chì',
+    desc: 'Lọc ngưỡng thích ứng cục bộ cho bút đen, bút chì hoặc ảnh chụp thiếu sáng.',
+  },
+  enhanced: {
+    label: 'Ảnh tăng nét',
+    desc: 'Tăng tương phản đen trắng cơ bản, phù hợp phiếu trắc nghiệm in rõ nét.',
+  },
+};
 
 interface ApiResult {
   ok: boolean;
@@ -278,6 +302,9 @@ export function BatchGradeView({
   const cancelRef = useRef(false);
 
   const [mode, setMode] = useState<GradeMode>('batch');
+  const [engine, setEngine] = useState<GradingEngine>('local_ocr');
+  const [ocrFilter, setOcrFilter] = useState<OcrFilterMode>('blue_ink');
+  const [blueSensitivity, setBlueSensitivity] = useState(18);
   const [preset, setPreset] = useState<CompressionPreset>('balanced');
   const [concurrency, setConcurrency] = useState(1);
   const [defaultExamCode, setDefaultExamCode] = useState('');
@@ -299,7 +326,16 @@ export function BatchGradeView({
     tokens: number;
     durationMs: number;
     pages: number;
+    engineUsed: GradingEngine;
   } | null>(null);
+  const [singleOcrPreview, setSingleOcrPreview] = useState<{
+    filteredUrl: string;
+    rawText: string;
+  } | null>(null);
+  const [showRawOcr, setShowRawOcr] = useState(false);
+  const [singleQuickAnswers, setSingleQuickAnswers] = useState<StudentAnswersMap>({});
+  const [savingSingleAnswers, setSavingSingleAnswers] = useState(false);
+  const [singleAnswersStatus, setSingleAnswersStatus] = useState('');
   const [singleEssayInputs, setSingleEssayInputs] = useState<string[]>([]);
   const [savingSingleEssay, setSavingSingleEssay] = useState(false);
   const [singleEssayStatus, setSingleEssayStatus] = useState('');
@@ -347,7 +383,10 @@ export function BatchGradeView({
         sliceFiles.map(async (file, idx) => {
           const itemId = sliceIds[idx];
           try {
-            const comp = await compressExamImage(file, preset);
+            // Keep color channels intact for local OCR blue-ink isolation
+            const effectivePreset: CompressionPreset =
+              engine === 'local_ocr' && preset === 'fast' ? 'balanced' : preset;
+            const comp = await compressExamImage(file, effectivePreset);
             setter((prev) =>
               prev.map((q) =>
                 q.id === itemId
@@ -379,7 +418,7 @@ export function BatchGradeView({
     }
   }
 
-  async function gradeSingleStudentMultiPage() {
+  async function gradeSingleStudentMultiPage(opts?: { reuseResultId?: string }) {
     if (!activeClass || !activeExam || singleBusy) return;
     const readyPages = singlePages.filter((p) => p.compressedBase64);
     if (readyPages.length === 0) {
@@ -390,97 +429,125 @@ export function BatchGradeView({
     const t0 = performance.now();
     setSingleBusy(true);
     setSingleError('');
-    setSingleResult(null);
+    if (!opts?.reuseResultId) {
+      setSingleResult(null);
+      setSingleOcrPreview(null);
+      setShowRawOcr(false);
+    }
+    setSingleAnswersStatus('');
     setSingleProgressText(`Đang tối ưu ${readyPages.length} trang...`);
 
     const refCode = defaultExamCode || activeExam.examCodes[0];
     const refVersion = activeExam.versions[refCode] || Object.values(activeExam.versions)[0];
 
     try {
-      // Adaptive compression so multi-page payloads upload & tokenize quickly on serverless hosts
-      let preparedImages = readyPages.map((p) => ({
-        base64: p.compressedBase64!,
-        mimeType: p.mimeType || 'image/jpeg',
-      }));
-      let totalLen = preparedImages.reduce((sum, img) => sum + img.base64.length, 0);
-      if (readyPages.length > 1 && totalLen > MAX_MULTI_PAGE_BASE64_BYTES) {
-        preparedImages = await Promise.all(
-          preparedImages.map((img) => recompressBase64(img.base64, img.mimeType, 1280, 0.74))
-        );
-        totalLen = preparedImages.reduce((sum, img) => sum + img.base64.length, 0);
-      }
-      if (readyPages.length > 1 && totalLen > MAX_MULTI_PAGE_BASE64_BYTES) {
-        preparedImages = await Promise.all(
-          preparedImages.map((img) => recompressBase64(img.base64, img.mimeType, 1120, 0.66))
-        );
-      }
-
-      const commonPayload = {
-        mcqCount: activeExam.mcqCount,
-        tfCount: activeExam.tfCount,
-        saCount: activeExam.saCount,
-        examCodes: activeExam.examCodes,
-      };
-
-      setSingleProgressText(
-        readyPages.length > 1
-          ? `Đang đọc gộp ${readyPages.length} trang...`
-          : 'Đang đọc bài làm...'
-      );
-
-      let aiData: ParsedAiSheet | undefined;
+      let aiData: ParsedAiSheet;
       let usedPerPageFallback = false;
+      let ocrPreview: { filteredUrl: string; rawText: string } | null = null;
 
-      const combinedRes = await requestGradeSheetWithRetry(
-        { ...commonPayload, images: preparedImages },
-        {
-          timeoutMs: readyPages.length > 1 ? 30_000 : 40_000,
-          onProgress: () =>
-            setSingleProgressText(
-              readyPages.length > 1
-                ? `Đang phân tích ${readyPages.length} trang...`
-                : 'Đang phân tích bài làm...'
-            ),
-          onRetryWait: (sec, att) =>
-            setSingleProgressText(`Chạm giới hạn tốc độ, tự thử lại lần ${att} sau ${sec}s...`),
-        }
-      );
-
-      if (combinedRes.ok && combinedRes.data) {
-        aiData = combinedRes.data;
-      } else if (readyPages.length > 1 && combinedRes.retryableTimeout && !combinedRes.retryableRateLimit) {
-        // Automatic fallback: read 1 page per HTTP request to bypass strict serverless timeouts
-        usedPerPageFallback = true;
-        const pageResults: ParsedAiSheet[] = [];
-        for (let i = 0; i < preparedImages.length; i++) {
-          setSingleProgressText(
-            `Mạng/máy chủ chậm, đang tách đọc trang ${i + 1}/${preparedImages.length}...`
-          );
-          const pageRes = await requestGradeSheetWithRetry(
-            {
-              ...commonPayload,
-              images: [preparedImages[i]],
-              pageIndex: i,
-              pageTotal: preparedImages.length,
-            },
-            {
-              timeoutMs: 40_000,
-              onRetryWait: (sec, att) =>
-                setSingleProgressText(
-                  `Trang ${i + 1}: chạm giới hạn tốc độ, thử lại lần ${att} sau ${sec}s...`
-                ),
-            }
-          );
-          if (!pageRes.ok || !pageRes.data) {
-            throw new Error(
-              pageRes.error || `Không đọc được trang ${i + 1}/${preparedImages.length}.`
-            );
-          }
-          pageResults.push(pageRes.data);
-        }
-        aiData = mergeParsedAiSheets(pageResults, activeExam.examCodes);
+      if (engine === 'local_ocr') {
+        const ocrRes = await runLocalOcrOnImages({
+          images: readyPages.map((p) => ({
+            base64: p.compressedBase64!,
+            mimeType: p.mimeType || 'image/jpeg',
+          })),
+          mcqCount: activeExam.mcqCount,
+          examCodes: activeExam.examCodes,
+          filterMode: ocrFilter,
+          blueSensitivity,
+          onProgress: (pct, status) => {
+            setSingleProgressText(pct > 0 && pct < 100 ? `${status} (${pct}%)` : status);
+          },
+        });
+        aiData = ocrRes.parsed;
+        ocrPreview = { filteredUrl: ocrRes.filteredDataUrl, rawText: ocrRes.rawText };
       } else {
-        throw new Error(combinedRes.error || 'Không thể chấm bài học sinh này.');
+        // Adaptive compression so multi-page payloads upload & tokenize quickly on serverless hosts
+        let preparedImages = readyPages.map((p) => ({
+          base64: p.compressedBase64!,
+          mimeType: p.mimeType || 'image/jpeg',
+        }));
+        let totalLen = preparedImages.reduce((sum, img) => sum + img.base64.length, 0);
+        if (readyPages.length > 1 && totalLen > MAX_MULTI_PAGE_BASE64_BYTES) {
+          preparedImages = await Promise.all(
+            preparedImages.map((img) => recompressBase64(img.base64, img.mimeType, 1280, 0.74))
+          );
+          totalLen = preparedImages.reduce((sum, img) => sum + img.base64.length, 0);
+        }
+        if (readyPages.length > 1 && totalLen > MAX_MULTI_PAGE_BASE64_BYTES) {
+          preparedImages = await Promise.all(
+            preparedImages.map((img) => recompressBase64(img.base64, img.mimeType, 1120, 0.66))
+          );
+        }
+
+        const commonPayload = {
+          mcqCount: activeExam.mcqCount,
+          tfCount: activeExam.tfCount,
+          saCount: activeExam.saCount,
+          examCodes: activeExam.examCodes,
+        };
+
+        setSingleProgressText(
+          readyPages.length > 1
+            ? `Đang đọc gộp ${readyPages.length} trang...`
+            : 'Đang đọc bài làm...'
+        );
+
+        const combinedRes = await requestGradeSheetWithRetry(
+          { ...commonPayload, images: preparedImages },
+          {
+            timeoutMs: readyPages.length > 1 ? 30_000 : 40_000,
+            onProgress: () =>
+              setSingleProgressText(
+                readyPages.length > 1
+                  ? `Đang phân tích ${readyPages.length} trang...`
+                  : 'Đang phân tích bài làm...'
+              ),
+            onRetryWait: (sec, att) =>
+              setSingleProgressText(`Chạm giới hạn tốc độ, tự thử lại lần ${att} sau ${sec}s...`),
+          }
+        );
+
+        if (combinedRes.ok && combinedRes.data) {
+          aiData = combinedRes.data;
+        } else if (
+          readyPages.length > 1 &&
+          combinedRes.retryableTimeout &&
+          !combinedRes.retryableRateLimit
+        ) {
+          // Automatic fallback: read 1 page per HTTP request to bypass strict serverless timeouts
+          usedPerPageFallback = true;
+          const pageResults: ParsedAiSheet[] = [];
+          for (let i = 0; i < preparedImages.length; i++) {
+            setSingleProgressText(
+              `Mạng/máy chủ chậm, đang tách đọc trang ${i + 1}/${preparedImages.length}...`
+            );
+            const pageRes = await requestGradeSheetWithRetry(
+              {
+                ...commonPayload,
+                images: [preparedImages[i]],
+                pageIndex: i,
+                pageTotal: preparedImages.length,
+              },
+              {
+                timeoutMs: 40_000,
+                onRetryWait: (sec, att) =>
+                  setSingleProgressText(
+                    `Trang ${i + 1}: chạm giới hạn tốc độ, thử lại lần ${att} sau ${sec}s...`
+                  ),
+              }
+            );
+            if (!pageRes.ok || !pageRes.data) {
+              throw new Error(
+                pageRes.error || `Không đọc được trang ${i + 1}/${preparedImages.length}.`
+              );
+            }
+            pageResults.push(pageRes.data);
+          }
+          aiData = mergeParsedAiSheets(pageResults, activeExam.examCodes);
+        } else {
+          throw new Error(combinedRes.error || 'Không thể chấm bài học sinh này.');
+        }
       }
 
       const detectedCode = (aiData.examCode || '').trim();
@@ -496,9 +563,11 @@ export function BatchGradeView({
       const studentAnswers = aiSheetToAnswersMap(aiData);
       const mergedNote = [
         readyPages.length > 1
-          ? usedPerPageFallback
-            ? `Tách đọc & gộp ${readyPages.length} trang`
-            : `Chấm gộp ${readyPages.length} trang`
+          ? engine === 'local_ocr'
+            ? `OCR cục bộ ${readyPages.length} trang`
+            : usedPerPageFallback
+              ? `Tách đọc & gộp ${readyPages.length} trang`
+              : `Chấm gộp ${readyPages.length} trang`
           : '',
         aiData.confidenceNote || '',
       ]
@@ -506,23 +575,29 @@ export function BatchGradeView({
         .join(' · ');
 
       const evaluated = evaluateStudentSheet({
-        id: makeSafeId('res'),
+        id: opts?.reuseResultId || makeSafeId('res'),
         ownerId,
         classId: activeClass.id,
         examId: activeExam.id,
         maxScore: activeExam.maxScore,
         version: matchedVersion,
-        studentName: manualName.trim() || aiData.studentName || '',
-        studentCode: manualCode.trim() || aiData.studentCode || '',
+        studentName:
+          manualName.trim() || aiData.studentName || (opts?.reuseResultId ? singleResult?.result.studentName || '' : ''),
+        studentCode:
+          manualCode.trim() || aiData.studentCode || (opts?.reuseResultId ? singleResult?.result.studentCode || '' : ''),
         examCode: matchedVersion.examCode,
         studentAnswers,
-        essayFeedback: [],
+        essayFeedback: opts?.reuseResultId ? singleResult?.result.essayFeedback || [] : [],
         uncertain: aiData.uncertain || [],
         confidenceNote: mergedNote,
       });
 
       setSingleProgressText('Đang lưu kết quả...');
-      await onSaveResult(evaluated);
+      if (opts?.reuseResultId) {
+        await onUpdateResult(evaluated);
+      } else {
+        await onSaveResult(evaluated);
+      }
 
       const tokens = (aiData.usage?.inputTokens || 0) + (aiData.usage?.outputTokens || 0);
       setSingleResult({
@@ -530,7 +605,10 @@ export function BatchGradeView({
         tokens,
         durationMs: Math.round(performance.now() - t0),
         pages: readyPages.length,
+        engineUsed: engine,
       });
+      setSingleOcrPreview(ocrPreview);
+      setSingleQuickAnswers({ ...studentAnswers });
       setSingleEssayInputs((evaluated.essayFeedback || []).map((e) => (e.score ? String(e.score) : '')));
       setSingleEssayStatus('');
     } catch (err) {
@@ -538,6 +616,44 @@ export function BatchGradeView({
     } finally {
       setSingleBusy(false);
       setSingleProgressText('');
+    }
+  }
+
+  async function handleSaveSingleAnswers() {
+    if (!singleResult || savingSingleAnswers) return;
+    const target = singleResult.result;
+    const exam = exams.find((e) => e.id === target.examId);
+    const version =
+      exam?.versions[target.examCode] || (exam ? Object.values(exam.versions)[0] : undefined);
+    if (!exam || !version) return;
+
+    setSavingSingleAnswers(true);
+    setSingleAnswersStatus('');
+    try {
+      const recalculated = evaluateStudentSheet({
+        id: target.id,
+        ownerId,
+        classId: target.classId,
+        examId: target.examId,
+        maxScore: exam.maxScore,
+        version,
+        studentName: target.studentName,
+        studentCode: target.studentCode,
+        examCode: version.examCode,
+        studentAnswers: singleQuickAnswers,
+        essayFeedback: target.essayFeedback,
+        uncertain: [],
+        confidenceNote: 'Đã rà soát đáp án trắc nghiệm',
+      });
+      await onUpdateResult({ ...recalculated, needsReview: false });
+      setSingleResult((prev) =>
+        prev ? { ...prev, result: { ...recalculated, needsReview: false } as GradingResultData } : null
+      );
+      setSingleAnswersStatus('saved');
+    } catch (err) {
+      setSingleAnswersStatus(err instanceof Error ? err.message : 'Lỗi lưu đáp án trắc nghiệm.');
+    } finally {
+      setSavingSingleAnswers(false);
     }
   }
 
@@ -596,6 +712,10 @@ export function BatchGradeView({
     setManualCode('');
     setSingleError('');
     setSingleResult(null);
+    setSingleOcrPreview(null);
+    setShowRawOcr(false);
+    setSingleQuickAnswers({});
+    setSingleAnswersStatus('');
     setSingleEssayInputs([]);
     setSingleEssayStatus('');
   }
@@ -631,37 +751,61 @@ export function BatchGradeView({
     const refVersion = activeExam.versions[refCode] || Object.values(activeExam.versions)[0];
 
     try {
-      const parsedRes = await requestGradeSheetWithRetry(
-        {
-          imageBase64: item.compressedBase64,
-          mimeType: item.mimeType || 'image/jpeg',
+      let aiData: ParsedAiSheet;
+      if (engine === 'local_ocr') {
+        const ocrRes = await runLocalOcrOnImages({
+          images: [{ base64: item.compressedBase64, mimeType: item.mimeType || 'image/jpeg' }],
           mcqCount: activeExam.mcqCount,
-          tfCount: activeExam.tfCount,
-          saCount: activeExam.saCount,
           examCodes: activeExam.examCodes,
-        },
-        {
-          timeoutMs: 38_000,
-          isCancelled: () => cancelRef.current,
-          onRetryWait: (sec, att) => {
+          filterMode: ocrFilter,
+          blueSensitivity,
+          onProgress: (pct, status) => {
             setQueue((prev) =>
               prev.map((q) =>
                 q.id === item.id
                   ? {
                       ...q,
-                      errorMessage: `Chạm giới hạn tốc độ, tự thử lại lần ${att} sau ${sec}s...`,
+                      errorMessage: pct > 0 && pct < 100 ? `${status} (${pct}%)` : status,
                     }
                   : q
               )
             );
           },
+        });
+        aiData = ocrRes.parsed;
+      } else {
+        const parsedRes = await requestGradeSheetWithRetry(
+          {
+            imageBase64: item.compressedBase64,
+            mimeType: item.mimeType || 'image/jpeg',
+            mcqCount: activeExam.mcqCount,
+            tfCount: activeExam.tfCount,
+            saCount: activeExam.saCount,
+            examCodes: activeExam.examCodes,
+          },
+          {
+            timeoutMs: 38_000,
+            isCancelled: () => cancelRef.current,
+            onRetryWait: (sec, att) => {
+              setQueue((prev) =>
+                prev.map((q) =>
+                  q.id === item.id
+                    ? {
+                        ...q,
+                        errorMessage: `Chạm giới hạn tốc độ, tự thử lại lần ${att} sau ${sec}s...`,
+                      }
+                    : q
+                )
+              );
+            },
+          }
+        );
+        if (!parsedRes.ok || !parsedRes.data) {
+          throw new Error(parsedRes.error || 'Lỗi máy chủ khi đọc phiếu.');
         }
-      );
-      if (!parsedRes.ok || !parsedRes.data) {
-        throw new Error(parsedRes.error || 'Lỗi máy chủ khi đọc phiếu.');
+        aiData = parsedRes.data;
       }
 
-      const aiData = parsedRes.data;
       const detectedCode = (aiData.examCode || '').trim();
       const matchedVersion =
         activeExam.versions[detectedCode] ||
@@ -733,7 +877,8 @@ export function BatchGradeView({
     setIsRunning(true);
 
     let cursor = 0;
-    const workerCount = Math.min(Math.max(1, concurrency), pending.length);
+    const workerCount =
+      engine === 'local_ocr' ? 1 : Math.min(Math.max(1, concurrency), pending.length);
 
     const workers = Array.from({ length: workerCount }, async () => {
       while (!cancelRef.current) {
@@ -743,9 +888,9 @@ export function BatchGradeView({
         const item = pending[idx];
         if (!item.compressedBase64) continue;
         await gradeBatchItem(item);
-        // Gentle spacing between sequential items reduces HTTP 429 rate-limit hits on free keys
+        // Local OCR needs only a tiny yield; AI Cloud uses pacing to avoid HTTP 429 rate limits
         if (idx + workerCount < pending.length && !cancelRef.current) {
-          const gapMs = workerCount === 1 ? 1500 : 800;
+          const gapMs = engine === 'local_ocr' ? 60 : workerCount === 1 ? 1500 : 800;
           await waitCancelable(gapMs, () => cancelRef.current);
         }
       }
@@ -820,34 +965,66 @@ export function BatchGradeView({
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">Chụp & Chấm trắc nghiệm</h1>
           <p className="text-sm text-slate-600 mt-1">
-            AI chỉ đọc thông tin & đáp án trắc nghiệm siêu tốc — điểm tự luận do giáo viên tự nhập
+            {engine === 'local_ocr'
+              ? 'Đọc ảnh bằng Tesseract.js miễn phí ngay trên trình duyệt — 0 token, không bị timeout máy chủ'
+              : 'AI chỉ đọc thông tin & đáp án trắc nghiệm — điểm tự luận do giáo viên tự nhập'}
           </p>
         </div>
 
-        {/* Mode Switcher */}
-        <div className="flex items-center gap-1 p-1 bg-slate-200/80 rounded-lg shrink-0 self-start sm:self-auto">
-          <button
-            type="button"
-            onClick={() => setMode('batch')}
-            className={`px-3.5 py-2 text-xs sm:text-sm font-medium rounded-md whitespace-nowrap transition-colors min-h-[38px] cursor-pointer ${
-              mode === 'batch' ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Hàng loạt (1 ảnh/HS)
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode('single')}
-            className={`px-3.5 py-2 text-xs sm:text-sm font-medium rounded-md whitespace-nowrap transition-colors min-h-[38px] cursor-pointer ${
-              mode === 'single' ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            1 học sinh (nhiều trang)
-          </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0 self-start lg:self-auto">
+          {/* Engine Switcher */}
+          <div className="flex items-center gap-1 p-1 bg-slate-200/80 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setEngine('local_ocr')}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs sm:text-sm font-medium rounded-md whitespace-nowrap transition-colors min-h-[38px] cursor-pointer ${
+                engine === 'local_ocr'
+                  ? 'bg-white text-teal-800 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Cpu className="w-3.5 h-3.5" />
+              <span>OCR miễn phí (Không AI)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setEngine('ai')}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs sm:text-sm font-medium rounded-md whitespace-nowrap transition-colors min-h-[38px] cursor-pointer ${
+                engine === 'ai'
+                  ? 'bg-white text-teal-800 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Cloud className="w-3.5 h-3.5" />
+              <span>AI Cloud</span>
+            </button>
+          </div>
+
+          {/* Mode Switcher */}
+          <div className="flex items-center gap-1 p-1 bg-slate-200/80 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setMode('batch')}
+              className={`px-3 py-2 text-xs sm:text-sm font-medium rounded-md whitespace-nowrap transition-colors min-h-[38px] cursor-pointer ${
+                mode === 'batch' ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Hàng loạt (1 ảnh/HS)
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('single')}
+              className={`px-3 py-2 text-xs sm:text-sm font-medium rounded-md whitespace-nowrap transition-colors min-h-[38px] cursor-pointer ${
+                mode === 'single' ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              1 học sinh (nhiều trang)
+            </button>
+          </div>
         </div>
       </div>
 
@@ -903,19 +1080,28 @@ export function BatchGradeView({
         </label>
 
         {mode === 'batch' ? (
-          <label className="block space-y-1.5">
-            <span className="text-xs font-medium text-slate-700">
-              Luồng xử lý song song ({concurrency})
-            </span>
-            <input
-              type="range"
-              min={1}
-              max={6}
-              value={concurrency}
-              onChange={(e) => setConcurrency(Number(e.target.value))}
-              className="w-full accent-teal-700 mt-2.5"
-            />
-          </label>
+          engine === 'local_ocr' ? (
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium text-slate-700 block">Chế độ xử lý</span>
+              <p className="text-sm font-medium text-teal-800 pt-2">
+                Chạy cục bộ trên máy · 0 token
+              </p>
+            </div>
+          ) : (
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-slate-700">
+                Luồng xử lý song song ({concurrency})
+              </span>
+              <input
+                type="range"
+                min={1}
+                max={6}
+                value={concurrency}
+                onChange={(e) => setConcurrency(Number(e.target.value))}
+                className="w-full accent-teal-700 mt-2.5"
+              />
+            </label>
+          )
         ) : (
           <div className="space-y-1.5">
             <span className="text-xs font-medium text-slate-700 block">Số trang tối đa</span>
@@ -931,7 +1117,7 @@ export function BatchGradeView({
         <div className="bg-white border border-slate-200 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label className="block space-y-1">
             <span className="text-xs font-medium text-slate-700">
-              Họ và tên học sinh (tùy chọn — bỏ trống để AI tự đọc)
+              Họ và tên học sinh (tùy chọn — bỏ trống để tự đọc)
             </span>
             <input
               type="text"
@@ -956,28 +1142,71 @@ export function BatchGradeView({
         </div>
       )}
 
-      {/* Compression Preset Selector */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg overflow-x-auto no-scrollbar">
-          {(['fast', 'balanced', 'high'] as CompressionPreset[]).map((p) => {
-            const meta = getPresetMeta(p);
-            const active = preset === p;
-            return (
-              <button
-                key={p}
-                type="button"
-                onClick={() => setPreset(p)}
-                className={`px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 min-h-[36px] cursor-pointer ${
-                  active ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {meta.label}
-              </button>
-            );
-          })}
+      {/* Engine-specific Image Settings */}
+      {engine === 'local_ocr' ? (
+        <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto no-scrollbar">
+              {(['blue_ink', 'adaptive_dark', 'enhanced'] as OcrFilterMode[]).map((f) => {
+                const active = ocrFilter === f;
+                return (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setOcrFilter(f)}
+                    className={`px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 min-h-[36px] cursor-pointer ${
+                      active ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {OCR_FILTER_META[f].label}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-xs text-slate-600">{OCR_FILTER_META[ocrFilter].desc}</p>
+          </div>
+          {ocrFilter === 'blue_ink' && (
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3 pt-2 border-t border-slate-100">
+              <span className="text-xs font-medium text-slate-700 shrink-0 tabular-nums">
+                Độ nhạy lọc mực xanh ({blueSensitivity})
+              </span>
+              <input
+                type="range"
+                min={8}
+                max={40}
+                value={blueSensitivity}
+                onChange={(e) => setBlueSensitivity(Number(e.target.value))}
+                className="w-full sm:w-56 accent-teal-700"
+              />
+              <span className="text-[11px] text-slate-500">
+                Giảm nếu mất nét chữ nhạt · Tăng nếu còn lẫn bóng chữ mặt sau
+              </span>
+            </div>
+          )}
         </div>
-        <p className="text-xs text-slate-600">{presetMeta.desc}</p>
-      </div>
+      ) : (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg overflow-x-auto no-scrollbar">
+            {(['fast', 'balanced', 'high'] as CompressionPreset[]).map((p) => {
+              const meta = getPresetMeta(p);
+              const active = preset === p;
+              return (
+                <button
+                  key={p}
+                  type="button"
+                  onClick={() => setPreset(p)}
+                  className={`px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 min-h-[36px] cursor-pointer ${
+                    active ? 'bg-white text-teal-800 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {meta.label}
+                </button>
+              );
+            })}
+          </div>
+          <p className="text-xs text-slate-600">{presetMeta.desc}</p>
+        </div>
+      )}
 
       {/* Capture / Upload Zone */}
       <div
@@ -1027,9 +1256,11 @@ export function BatchGradeView({
             </button>
           </div>
           <p className="text-xs text-slate-500">
-            {mode === 'single'
-              ? 'Gộp nhiều trang ảnh phần trắc nghiệm của 1 học sinh. Khuyên dùng chế độ Cân bằng (giữ màu mực) để đọc đúng nét khoanh tròn & tô bút chì.'
-              : 'Mỗi ảnh là 1 phiếu trắc nghiệm học sinh. Khuyên dùng chế độ Cân bằng (giữ màu mực 1280px) để đảm bảo độ chính xác cao nhất.'}
+            {engine === 'local_ocr'
+              ? 'OCR miễn phí đọc tốt nhất dạng "Câu 1: A", "1. B" rõ nét. Sau khi quét, bạn xem lại ảnh đã lọc và chỉnh nhanh câu đọc thiếu ngay bên dưới (chữ viết tay quá xấu nên chuyển sang AI Cloud).'
+              : mode === 'single'
+                ? 'Gộp nhiều trang ảnh phần trắc nghiệm của 1 học sinh. Khuyên dùng chế độ Cân bằng (giữ màu mực) để đọc đúng nét khoanh tròn & tô bút chì.'
+                : 'Mỗi ảnh là 1 phiếu trắc nghiệm học sinh. Khuyên dùng chế độ Cân bằng (giữ màu mực 1280px) để đảm bảo độ chính xác cao nhất.'}
           </p>
         </div>
 
@@ -1087,7 +1318,7 @@ export function BatchGradeView({
                   </button>
                   <button
                     type="button"
-                    onClick={gradeSingleStudentMultiPage}
+                    onClick={() => gradeSingleStudentMultiPage()}
                     disabled={singleBusy || compressingSingle || readySingleCount === 0}
                     className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 disabled:opacity-50 min-h-[42px] cursor-pointer"
                   >
@@ -1099,7 +1330,11 @@ export function BatchGradeView({
                     ) : (
                       <>
                         <Play className="w-4 h-4" />
-                        <span>Chấm 1 học sinh ({readySingleCount} trang)</span>
+                        <span>
+                          {engine === 'local_ocr'
+                            ? `Quét OCR miễn phí (${readySingleCount} trang)`
+                            : `Chấm 1 học sinh (${readySingleCount} trang)`}
+                        </span>
                       </>
                     )}
                   </button>
@@ -1238,6 +1473,149 @@ export function BatchGradeView({
                   </div>
                 )}
               </div>
+
+              {/* Filtered OCR Image Preview & Quick Editable Answer Grid */}
+              {(() => {
+                const matchedExam = exams.find((e) => e.id === singleResult.result.examId);
+                const matchedVersion =
+                  matchedExam?.versions[singleResult.result.examCode] ||
+                  (matchedExam ? Object.values(matchedExam.versions)[0] : undefined);
+                const mcqItems = matchedVersion?.mcqItems || [];
+
+                return (
+                  <div className="pt-3 border-t border-slate-200 space-y-4">
+                    {singleOcrPreview && (
+                      <div className="space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-xs font-semibold text-slate-800">
+                            Ảnh đã lọc cho Tesseract OCR (kiểm tra xem có bị mất nét mực không)
+                          </p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setShowRawOcr((v) => !v)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/70 rounded-md cursor-pointer"
+                            >
+                              {showRawOcr ? (
+                                <EyeOff className="w-3.5 h-3.5" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5" />
+                              )}
+                              <span>{showRawOcr ? 'Ẩn văn bản OCR' : 'Xem văn bản OCR gốc'}</span>
+                            </button>
+                            {engine === 'local_ocr' && readySingleCount > 0 && (
+                              <button
+                                type="button"
+                                disabled={singleBusy}
+                                onClick={() =>
+                                  gradeSingleStudentMultiPage({
+                                    reuseResultId: singleResult.result.id,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-md disabled:opacity-50 cursor-pointer"
+                              >
+                                <RefreshCw className="w-3.5 h-3.5" />
+                                <span>Quét lại với bộ lọc mới</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <div className="border border-slate-200 rounded-lg overflow-hidden bg-white max-h-64">
+                            <img
+                              src={singleOcrPreview.filteredUrl}
+                              alt="Ảnh sau khi lọc OCR"
+                              className="w-full h-full max-h-64 object-contain bg-slate-50"
+                            />
+                          </div>
+                          {showRawOcr && (
+                            <pre className="text-[11px] font-mono bg-slate-900 text-slate-100 p-3 rounded-lg overflow-auto max-h-64 whitespace-pre-wrap">
+                              {singleOcrPreview.rawText || '(Không nhận diện được dòng văn bản nào)'}
+                            </pre>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {mcqItems.length > 0 && (
+                      <div className="space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-xs font-semibold text-slate-800">
+                            Rà soát nhanh đáp án trắc nghiệm ({mcqItems.length} câu) — chạm để sửa nếu OCR đọc nhầm
+                          </p>
+                          {singleAnswersStatus === 'saved' && (
+                            <span className="text-xs text-emerald-700 font-medium">
+                              Đã lưu & tính lại điểm!
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-10 gap-1.5">
+                          {mcqItems.map((item) => {
+                            const key = `M${item.q}`;
+                            const val = (singleQuickAnswers[key] || '').trim().toUpperCase();
+                            const isEmpty = !val;
+                            const isCorrect = !isEmpty && val === item.answer.trim().toUpperCase();
+                            return (
+                              <label
+                                key={key}
+                                className={`flex flex-col items-center p-1.5 rounded-lg border text-center ${
+                                  isEmpty
+                                    ? 'bg-amber-50 border-amber-300'
+                                    : isCorrect
+                                      ? 'bg-emerald-50 border-emerald-300'
+                                      : 'bg-rose-50 border-rose-300'
+                                }`}
+                              >
+                                <span className="text-[10px] font-mono font-semibold text-slate-600">
+                                  C{item.q}
+                                </span>
+                                <select
+                                  value={val}
+                                  onChange={(e) => {
+                                    setSingleAnswersStatus('');
+                                    setSingleQuickAnswers((prev) => ({
+                                      ...prev,
+                                      [key]: e.target.value,
+                                    }));
+                                  }}
+                                  className="w-full text-center font-mono text-xs font-bold bg-transparent text-slate-900 focus:outline-none cursor-pointer"
+                                >
+                                  <option value="">-</option>
+                                  <option value="A">A</option>
+                                  <option value="B">B</option>
+                                  <option value="C">C</option>
+                                  <option value="D">D</option>
+                                </select>
+                                {!isCorrect && (
+                                  <span className="text-[9px] font-mono text-teal-800">
+                                    ĐA:{item.answer}
+                                  </span>
+                                )}
+                              </label>
+                            );
+                          })}
+                        </div>
+
+                        {singleAnswersStatus && singleAnswersStatus !== 'saved' && (
+                          <p className="text-xs text-rose-700">{singleAnswersStatus}</p>
+                        )}
+                        <button
+                          type="button"
+                          disabled={savingSingleAnswers}
+                          onClick={handleSaveSingleAnswers}
+                          className="inline-flex items-center justify-center px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 disabled:opacity-60 min-h-[40px] cursor-pointer"
+                        >
+                          {savingSingleAnswers
+                            ? 'Đang lưu...'
+                            : 'Lưu đáp án trắc nghiệm & tính lại điểm'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {singleResult.result.essayFeedback.length > 0 && (
                 <div className="space-y-2.5 pt-3 border-t border-slate-200">
