@@ -313,7 +313,10 @@ service cloud.firestore {
             'updatedAt'
           ])
           && get(/databases/$(database)/documents/classes/$(classId)).data.ownerId == request.auth.uid
-          && get(/databases/$(database)/documents/exams/$(incoming().examId)).data.ownerId == request.auth.uid;
+          && (
+            incoming().examId == existing().examId
+            || get(/databases/$(database)/documents/exams/$(incoming().examId)).data.ownerId == request.auth.uid
+          );
 
         allow delete: if isVerifiedUser()
           && isValidId(classId)

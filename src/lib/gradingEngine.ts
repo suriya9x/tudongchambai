@@ -175,10 +175,14 @@ export function evaluateStudentSheet(params: {
   // 4. Essay items (already scored by AI against rubric or edited by teacher)
   let essayScore = 0;
   const normalizedEssay: EssayFeedbackItem[] = [];
-  for (const rubricItem of version.essayItems) {
-    const found = essayFeedback.find((e) => e.q.toUpperCase() === rubricItem.q.toUpperCase());
-    const clampedScore = found
-      ? Math.max(0, Math.min(rubricItem.maxPoints, round2(Number(found.score) || 0)))
+  version.essayItems.forEach((rubricItem, idx) => {
+    const targetQ = rubricItem.q.trim().toUpperCase();
+    const found =
+      essayFeedback.find((e) => (e.q || '').trim().toUpperCase() === targetQ) ||
+      (essayFeedback.length === version.essayItems.length ? essayFeedback[idx] : undefined);
+    const parsedScore = found ? Number(String(found.score).replace(',', '.')) : 0;
+    const clampedScore = Number.isFinite(parsedScore)
+      ? Math.max(0, Math.min(rubricItem.maxPoints, round2(parsedScore)))
       : 0;
     essayScore += clampedScore;
     normalizedEssay.push({
@@ -200,7 +204,7 @@ export function evaluateStudentSheet(params: {
         lostPoints: round2(rubricItem.maxPoints - clampedScore),
       });
     }
-  }
+  });
 
   mcqScore = round2(mcqScore);
   essayScore = round2(essayScore);

@@ -61,8 +61,10 @@ export function ResultsView({
   const [editExamCode, setEditExamCode] = useState('');
   const [editAnswers, setEditAnswers] = useState<StudentAnswersMap>({});
   const [editEssay, setEditEssay] = useState<EssayFeedbackItem[]>([]);
+  const [editEssayScoreInputs, setEditEssayScoreInputs] = useState<string[]>([]);
   const [editNote, setEditNote] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState('');
 
   const activeClass = classes.find((c) => c.id === selectedClassId);
 
@@ -116,6 +118,11 @@ export function ResultsView({
       });
   }, [results]);
 
+  function parseDecimal(raw: string): number {
+    const num = Number(String(raw ?? '').trim().replace(',', '.'));
+    return Number.isFinite(num) ? num : 0;
+  }
+
   function openEditor(r: GradingResultData) {
     setEditing(r);
     setEditName(r.studentName);
@@ -123,17 +130,30 @@ export function ResultsView({
     setEditExamCode(r.examCode);
     setEditAnswers({ ...r.studentAnswers });
     setEditEssay(r.essayFeedback.map((e) => ({ ...e })));
+    setEditEssayScoreInputs(r.essayFeedback.map((e) => String(e.score)));
     setEditNote(r.reviewNote);
+    setEditError('');
+  }
+
+  function buildNormalizedEssay(): EssayFeedbackItem[] {
+    return editEssay.map((es, idx) => {
+      const raw = editEssayScoreInputs[idx] ?? String(es.score);
+      const parsed = parseDecimal(raw);
+      const clamped = Math.max(0, Math.min(es.maxPoints, Math.round(parsed * 100) / 100));
+      return { ...es, score: clamped };
+    });
   }
 
   async function handleSaveEdit() {
-    if (!editing) return;
+    if (!editing || savingEdit) return;
     const exam = exams.find((e) => e.id === editing.examId);
     const version =
       exam?.versions[editExamCode] ||
       (exam ? Object.values(exam.versions)[0] : undefined);
+    const normalizedEssay = buildNormalizedEssay();
 
     setSavingEdit(true);
+    setEditError('');
     try {
       if (exam && version) {
         const recalculated = evaluateStudentSheet({
@@ -147,12 +167,14 @@ export function ResultsView({
           studentCode: editCode,
           examCode: version.examCode,
           studentAnswers: editAnswers,
-          essayFeedback: editEssay,
+          essayFeedback: normalizedEssay,
           uncertain: [],
           confidenceNote: editNote,
         });
         await onUpdateResult({ ...recalculated, needsReview: false });
       } else {
+        const essaySum = Math.round(normalizedEssay.reduce((a, b) => a + b.score, 0) * 100) / 100;
+        const total = Math.round(Math.min(editing.maxScore, editing.mcqScore + essaySum) * 100) / 100;
         await onUpdateResult({
           id: editing.id,
           ownerId: editing.ownerId,
@@ -162,23 +184,28 @@ export function ResultsView({
           studentCode: editCode.trim(),
           examCode: editExamCode.trim(),
           mcqScore: editing.mcqScore,
-          essayScore: editEssay.reduce((a, b) => a + (Number(b.score) || 0), 0),
-          totalScore:
-            Math.round(
-              (editing.mcqScore + editEssay.reduce((a, b) => a + (Number(b.score) || 0), 0)) * 100
-            ) / 100,
+          essayScore: essaySum,
+          totalScore: total,
           maxScore: editing.maxScore,
           correctCount: editing.correctCount,
           wrongCount: editing.wrongCount,
           wrongList: editing.wrongList,
           wrongDetails: editing.wrongDetails,
           studentAnswers: editAnswers,
-          essayFeedback: editEssay,
+          essayFeedback: normalizedEssay,
           needsReview: false,
           reviewNote: editNote,
         });
       }
       setEditing(null);
+    } catch (err) {
+      console.error('[ResultsView] Save edit failed:', err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      if (rawMsg.includes('Missing or insufficient permissions')) {
+        setEditError('Không có quyền cập nhật bài này trên Firestore. Vui lòng đăng nhập lại hoặc kiểm tra bộ quy tắc.');
+      } else {
+        setEditError(`Lưu không thành công: ${rawMsg.slice(0, 180)}`);
+      }
     } finally {
       setSavingEdit(false);
     }
@@ -197,6 +224,13 @@ export function ResultsView({
   const editingVersion =
     editingExam?.versions[editExamCode] ||
     (editingExam ? Object.values(editingExam.versions)[0] : null);
+
+  const previewEssayScore = editing
+    ? Math.round(buildNormalizedEssay().reduce((sum, item) => sum + item.score, 0) * 100) / 100
+    : 0;
+  const previewTotalScore = editing
+    ? Math.round(Math.min(editing.maxScore, editing.mcqScore + previewEssayScore) * 100) / 100
+    : 0;
 
   return (
     <div className="space-y-6">
@@ -500,7 +534,8 @@ export function ResultsView({
               <div>
                 <h2 className="text-base font-semibold text-slate-900">Chi tiết & chỉnh sửa bài chấm</h2>
                 <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                  TN: {editing.mcqScore}đ · TL: {editing.essayScore}đ · Tổng: {editing.totalScore}/{editing.maxScore}đ
+                  TN: {editing.mcqScore.toFixed(2)}đ · TL: {previewEssayScore.toFixed(2)}đ · Tổng:{' '}
+                  <strong className="text-teal-800">{previewTotalScore.toFixed(2)}</strong>/{editing.maxScore}đ
                 </p>
               </div>
               <button
@@ -513,6 +548,11 @@ export function ResultsView({
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-5">
+              {editError && (
+                <div className="text-xs sm:text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3.5 py-2.5">
+                  {editError}
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <label className="block space-y-1">
                   <span className="text-xs font-medium text-slate-700">Họ và tên</span>
@@ -605,15 +645,14 @@ export function ResultsView({
                         <label className="inline-flex items-center gap-1.5 text-xs">
                           <span>Điểm</span>
                           <input
-                            type="number"
-                            step="0.25"
-                            min={0}
-                            max={es.maxPoints}
-                            value={es.score}
+                            type="text"
+                            inputMode="decimal"
+                            value={editEssayScoreInputs[idx] ?? String(es.score)}
                             onChange={(e) => {
-                              const next = Number(e.target.value) || 0;
-                              setEditEssay((prev) =>
-                                prev.map((it, i) => (i === idx ? { ...it, score: next } : it))
+                              const rawVal = e.target.value;
+                              if (!/^[0-9.,]*$/.test(rawVal)) return;
+                              setEditEssayScoreInputs((prev) =>
+                                prev.map((val, i) => (i === idx ? rawVal : val))
                               );
                             }}
                             className="w-16 text-right font-mono px-2 py-1 border border-slate-300 rounded tabular-nums"
