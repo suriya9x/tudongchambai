@@ -180,6 +180,27 @@ function cropSurface(surface: GraySurface, x0: number, y0: number, x1: number, y
   return { width, height, gray };
 }
 
+function rotateSurface90(surface: GraySurface, dir: 'ccw' | 'cw'): GraySurface {
+  const { width: W, height: H, gray } = surface;
+  const out = new Uint8Array(W * H);
+  if (dir === 'ccw') {
+    for (let y = 0; y < H; y++) {
+      const sOff = y * W;
+      for (let x = 0; x < W; x++) {
+        out[(W - 1 - x) * H + y] = gray[sOff + x];
+      }
+    }
+  } else {
+    for (let y = 0; y < H; y++) {
+      const sOff = y * W;
+      for (let x = 0; x < W; x++) {
+        out[x * H + (H - 1 - y)] = gray[sOff + x];
+      }
+    }
+  }
+  return { width: H, height: W, gray: out };
+}
+
 /**
  * Smooth continuous blue-ink isolation or adaptive dark-ink thresholding.
  */
@@ -450,8 +471,95 @@ function getCleanMainCluster(
 }
 
 /**
+ * Preserves widely spaced answer letters inside a single row (e.g. "Câu 10   C")
+ * by merging clusters separated by <= maxGap and discarding only tiny specks.
+ */
+function getCleanLineBox(
+  surface: GraySurface,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  maxGap = 95
+): BBox | null {
+  const { width: W, height: H, gray } = surface;
+  const rx0 = Math.max(0, Math.min(W - 1, Math.floor(x0)));
+  const rx1 = Math.max(rx0, Math.min(W - 1, Math.ceil(x1)));
+  const ry0 = Math.max(0, Math.min(H - 1, Math.floor(y0)));
+  const ry1 = Math.max(ry0, Math.min(H - 1, Math.ceil(y1)));
+
+  const col = new Int32Array(rx1 - rx0 + 1);
+  for (let y = ry0; y <= ry1; y++) {
+    const row = y * W;
+    for (let x = rx0; x <= rx1; x++) {
+      if (gray[row + x] < 220) col[x - rx0]++;
+    }
+  }
+
+  const clusters: Array<{ x0: number; x1: number; mass: number }> = [];
+  let inC = false;
+  let cs = 0;
+  let gap = 0;
+  let mass = 0;
+  for (let i = 0; i < col.length; i++) {
+    if (col[i] > 0) {
+      if (!inC) {
+        inC = true;
+        cs = i;
+        mass = 0;
+      }
+      mass += col[i];
+      gap = 0;
+    } else if (inC) {
+      gap++;
+      if (gap > maxGap) {
+        if (mass >= 30) clusters.push({ x0: rx0 + cs, x1: rx0 + i - gap, mass });
+        inC = false;
+      }
+    }
+  }
+  if (inC && mass >= 30) clusters.push({ x0: rx0 + cs, x1: rx0 + col.length - 1, mass });
+  if (clusters.length === 0) return null;
+
+  // Keep the dominant cluster and any adjacent substantial clusters (e.g. a widely spaced answer letter)
+  const main = clusters.reduce((best, c) => (c.mass > best.mass ? c : best), clusters[0]);
+  const kept = clusters.filter((c) => {
+    if (c === main) return true;
+    const dist = c.x0 > main.x1 ? c.x0 - main.x1 : main.x0 > c.x1 ? main.x0 - c.x1 : 0;
+    return dist <= maxGap && c.mass >= 45;
+  });
+
+  const fx0 = Math.min(...kept.map((c) => c.x0));
+  const fx1 = Math.max(...kept.map((c) => c.x1));
+  const totalMass = kept.reduce((s, c) => s + c.mass, 0);
+
+  let minY = H;
+  let maxY = -1;
+  for (let y = ry0; y <= ry1; y++) {
+    const row = y * W;
+    for (let x = fx0; x <= fx1; x++) {
+      if (gray[row + x] < 220) {
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxY < minY) return null;
+
+  return {
+    x0: fx0,
+    x1: fx1,
+    y0: minY,
+    y1: maxY,
+    w: fx1 - fx0,
+    h: maxY - minY,
+    mass: totalMass,
+  };
+}
+
+/**
  * Finds the rightmost single-letter answer bounding box inside a same-line row
- * like "Câu 1: A", "2 A", "12B", "21 A", "24 B".
+ * like "Câu 1: A", "2 A", "12B", "21 A", "24 B", ignoring trailing specks/descenders.
  */
 function findRightmostCharBox(surface: GraySurface, box: BBox): BBox {
   const { width: W, height: H, gray } = surface;
@@ -459,6 +567,7 @@ function findRightmostCharBox(surface: GraySurface, box: BBox): BBox {
   const rx1 = Math.min(W - 1, Math.ceil(box.x1));
   const ry0 = Math.max(0, Math.floor(box.y0));
   const ry1 = Math.min(H - 1, Math.ceil(box.y1));
+  const rowH = Math.max(12, ry1 - ry0);
 
   const col = new Int32Array(rx1 - rx0 + 1);
   for (let y = ry0; y <= ry1; y++) {
@@ -468,7 +577,24 @@ function findRightmostCharBox(surface: GraySurface, box: BBox): BBox {
     }
   }
 
-  const segs: Array<{ x0: number; x1: number; w: number; mass: number }> = [];
+  const measureSegY = (sx0: number, sx1: number) => {
+    let minY = ry1;
+    let maxY = ry0;
+    for (let y = ry0; y <= ry1; y++) {
+      const row = y * W;
+      for (let x = sx0; x <= sx1; x++) {
+        if (gray[row + x] < 215) {
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+          break;
+        }
+      }
+    }
+    if (maxY < minY) return { y0: ry0, y1: ry1, h: rowH };
+    return { y0: minY, y1: maxY, h: maxY - minY };
+  };
+
+  const segs: Array<{ x0: number; x1: number; w: number; mass: number; y0: number; y1: number; h: number }> = [];
   let inS = false;
   let ss = 0;
   let segMass = 0;
@@ -482,24 +608,34 @@ function findRightmostCharBox(surface: GraySurface, box: BBox): BBox {
       segMass += col[i];
     } else if (inS) {
       if (i - ss >= 5 && segMass >= 22) {
-        segs.push({ x0: rx0 + ss, x1: rx0 + i - 1, w: i - ss, mass: segMass });
+        const yInfo = measureSegY(rx0 + ss, rx0 + i - 1);
+        segs.push({ x0: rx0 + ss, x1: rx0 + i - 1, w: i - ss, mass: segMass, ...yInfo });
       }
       inS = false;
     }
   }
   if (inS && col.length - ss >= 5 && segMass >= 22) {
-    segs.push({ x0: rx0 + ss, x1: rx1, w: col.length - ss, mass: segMass });
+    const yInfo = measureSegY(rx0 + ss, rx1);
+    segs.push({ x0: rx0 + ss, x1: rx1, w: col.length - ss, mass: segMass, ...yInfo });
   }
 
-  // Drop trailing punctuation specks (tiny mass compared to real letter)
-  while (segs.length >= 2 && segs[segs.length - 1].mass < 35 && segs[segs.length - 1].w < 12) {
-    segs.pop();
+  // Drop trailing punctuation specks and upper-line descender loops (e.g. "g"/"ệ" above Q1)
+  while (segs.length >= 2) {
+    const tail = segs[segs.length - 1];
+    const isTinySpeck = tail.mass < 35 && tail.w < 12;
+    const isShortFragment = tail.h < Math.max(18, rowH * 0.44) && tail.mass < 110;
+    const isUpperDescender = tail.y1 < ry0 + rowH * 0.52;
+    if (isTinySpeck || isShortFragment || isUpperDescender) {
+      segs.pop();
+    } else {
+      break;
+    }
   }
 
   if (segs.length >= 2) {
     const last = segs[segs.length - 1];
     if (last.w >= 10 && last.w <= 68) {
-      return { x0: last.x0, x1: last.x1, y0: ry0, y1: ry1, w: last.w, h: ry1 - ry0 };
+      return { x0: last.x0, x1: last.x1, y0: last.y0, y1: last.y1, w: last.w, h: last.h };
     }
   }
 
@@ -507,7 +643,8 @@ function findRightmostCharBox(surface: GraySurface, box: BBox): BBox {
   const lw = Math.max(10, rx1 - rx0);
   const sliceW = Math.min(Math.round(lw * 0.38), 44);
   const sx0 = Math.max(rx0, rx1 - sliceW);
-  return { x0: sx0, x1: rx1, y0: ry0, y1: ry1, w: rx1 - sx0, h: ry1 - ry0 };
+  const yInfo = measureSegY(sx0, rx1);
+  return { x0: sx0, x1: rx1, y0: yInfo.y0, y1: yInfo.y1, w: rx1 - sx0, h: yInfo.h };
 }
 
 function splitTallLineBox(surface: GraySurface, box: BBox, medianH: number): BBox[] {
@@ -608,20 +745,44 @@ function normalizeQuestionDigits(raw: string): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-function isEssayHeadingLine(text: string): boolean {
-  const norm = text
+function normalizeViPlain(text: string): string {
+  return text
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
-  return /\btu\s*luan\b/.test(norm) || /^ii\s*[.,:]/.test(norm) || /\bphan\s*ii\b/.test(norm);
+}
+
+function isEssayHeadingLine(text: string): boolean {
+  const norm = normalizeViPlain(text).trim();
+  if (/\btu\s*lu[aao0u]{1,3}n?\b/.test(norm)) return true;
+  if (/\blu[aao0]n\b|\bu[o0]tn\b|\bjuco\b/.test(norm)) return true;
+  if (/\bphan\s*ii\b/.test(norm)) return true;
+  // Require non-answer tail so rows like "11 A" or "II B" never trigger essay stop
+  if (
+    /^(?:ii|tt|il|tj|ij)\s*[.,:\[\s]+[a-z\[].{2,}$/.test(norm) &&
+    !hasTrailingSingleLetter(text)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isMcqSectionHeadingLine(text: string): boolean {
+  const norm = normalizeViPlain(text).trim();
+  if (/\btrac\b|\bnghiem\b|\bnghi\s*em\b|\bphan\s*(?:i|1)\b/.test(norm)) return true;
+  // Handwritten "I. Trắc Nghiệm" often OCRs as "T Tan¢ Nokon", "I. Tnac Nghiem", etc.
+  if (/^[it1l|]\s*[.,:\s]+\s*[tf][a-z¢]{2,5}\s+[a-z]{3,}/i.test(norm)) return true;
+  return false;
 }
 
 function isMetadataHeaderLine(text: string): boolean {
-  const norm = text
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
+  const norm = normalizeViPlain(text);
   return /\b(ho\s*va?\s*ten|truong|lop\b|mon\b|sbd|thcs|thpt|kiem\s*tra)\b/.test(norm);
+}
+
+function hasTrailingSingleLetter(text: string): boolean {
+  const t = (text || '').trim();
+  return /(?:^|[\s:.;=\-)\]#])([ABCD48@(<])[.,:;®°"'`|\s]*$/i.test(t);
 }
 
 async function recognizeSingleAnswerLetter(
@@ -661,13 +822,14 @@ async function recognizeSingleAnswerLetter(
 function flattenLines(blocks: unknown[] | null | undefined, surface: GraySurface): Array<{ text: string; box: BBox }> {
   const out: Array<{ text: string; box: BBox }> = [];
   if (!Array.isArray(blocks)) return out;
+  const lineGap = Math.max(70, Math.min(110, Math.round(surface.width * 0.16)));
   for (const block of blocks as TesseractBlockNode[]) {
     for (const para of block.paragraphs || []) {
       for (const line of para.lines || []) {
         const text = (line.text || '').trim();
         const b = line.bbox;
         if (!text || !b) continue;
-        const clean = getCleanMainCluster(surface, b.x0, b.y0, b.x1, b.y1, 46);
+        const clean = getCleanLineBox(surface, b.x0, b.y0, b.x1, b.y1, lineGap);
         if (!clean || clean.h < 12) continue;
         out.push({ text, box: clean });
       }
@@ -685,7 +847,8 @@ function flattenLines(blocks: unknown[] | null | undefined, surface: GraySurface
 async function extractColumnAnswers(
   worker: Worker,
   colSurface: GraySurface,
-  maxExpected: number
+  maxExpected: number,
+  pageWidth: number
 ): Promise<{ answers: string[]; matched: boolean; modeLabel: string; rawText: string }> {
   await worker.setParameters({
     tessedit_pageseg_mode: '6' as never,
@@ -703,30 +866,99 @@ async function extractColumnAnswers(
   const heights = rawLines.map((l) => l.box.h).sort((a, b) => a - b);
   const medianH = heights[Math.floor(heights.length * 0.45)] || 40;
 
+  // Compute early compact width baseline against FULL PAGE width so tightly-cropped
+  // 1-column MCQ sheets are never falsely flagged as essay prose.
+  const proseCutoffW = Math.max(460, Math.round(pageWidth * 0.48));
+  const earlyCompactWidths = rawLines
+    .slice(1, Math.min(rawLines.length, 9))
+    .map((l) => l.box.w)
+    .filter((w) => w < proseCutoffW)
+    .sort((a, b) => a - b);
+  const earlyHeaderW =
+    earlyCompactWidths.length >= 2
+      ? earlyCompactWidths[Math.floor(earlyCompactWidths.length * 0.7)]
+      : rawLines
+          .map((l) => l.box.w)
+          .filter((w) => w < proseCutoffW)
+          .sort((a, b) => a - b)[0] || 180;
+
+  // Skip top metadata lines ("Họ và tên...", "Lớp...") and MCQ section heading ("I. Trắc Nghiệm"),
+  // and clamp any vertically overlapping first MCQ row below the skipped heading instead of splitting it.
+  let startIdx = 0;
+  let lastSkippedY1 = -1;
+  while (startIdx < Math.min(5, rawLines.length - 2)) {
+    const l = rawLines[startIdx];
+    const isMeta = isMetadataHeaderLine(l.text);
+    const isMcqHead =
+      isMcqSectionHeadingLine(l.text) ||
+      (startIdx === 0 &&
+        rawLines.length >= 5 &&
+        l.box.w > earlyHeaderW * 1.38 &&
+        l.box.w < proseCutoffW &&
+        !hasTrailingSingleLetter(l.text));
+    if (isMeta || isMcqHead) {
+      lastSkippedY1 = Math.max(lastSkippedY1, l.box.y1);
+      startIdx++;
+      continue;
+    }
+    break;
+  }
+
   const boxes: BBox[] = [];
-  for (const l of rawLines) {
-    const splits = splitTallLineBox(colSurface, l.box, medianH);
+  const lineGap = Math.max(70, Math.min(110, Math.round(colSurface.width * 0.16)));
+  for (let li = startIdx; li < rawLines.length; li++) {
+    const l = rawLines[li];
+    let box = l.box;
+    // If first MCQ row's bbox absorbed a descender from "I. Trắc Nghiệm", trim it cleanly below heading
+    if (li === startIdx && lastSkippedY1 > 0 && box.y0 < lastSkippedY1 && box.h > medianH * 1.35) {
+      const clamped = getCleanLineBox(colSurface, box.x0, lastSkippedY1 + 2, box.x1, box.y1, lineGap);
+      if (clamped && clamped.h >= 12) {
+        boxes.push({ ...clamped, text: l.text });
+        continue;
+      }
+    }
+    const splits = splitTallLineBox(colSurface, box, medianH);
     for (const sp of splits) {
-      const tight = getCleanMainCluster(colSurface, sp.x0, sp.y0, sp.x1, sp.y1, 40);
+      const tight = getCleanLineBox(colSurface, sp.x0, sp.y0, sp.x1, sp.y1, lineGap);
       if (tight && tight.h >= 12) {
         boxes.push({ ...tight, text: splits.length === 1 ? l.text : '' });
       }
     }
   }
 
-  // Filter out top metadata lines (Họ tên, Lớp, SBD...) and stop at essay heading ("II. Tự luận")
+  // Filter rows and cut cleanly at essay section ("II. Tự luận", "Câu 1:", or full-width prose jump)
   const filtered: BBox[] = [];
-  const wSorted = boxes.map((b) => b.w).sort((a, b) => a - b);
-  const typicalHeaderW = wSorted[Math.floor(wSorted.length * 0.72)] || 150;
   for (let i = 0; i < boxes.length; i++) {
     const b = boxes[i];
-    if (filtered.length === 0 && b.text && isMetadataHeaderLine(b.text)) continue;
-    if (
-      filtered.length >= 3 &&
-      ((b.text && isEssayHeadingLine(b.text)) ||
-        (i >= Math.floor(boxes.length * 0.6) && b.w > typicalHeaderW * 1.45 && boxes.length >= 6))
-    ) {
-      break;
+    if (filtered.length >= 3) {
+      const isProseJump = b.w > proseCutoffW;
+      if (isProseJump) {
+        // Trim trailing "Câu 1:" sub-heading and "II. Tự luận" heading right before the prose jump
+        if (filtered.length >= 4) {
+          const prev = filtered[filtered.length - 1];
+          const prevIsSubHead =
+            prev.w < earlyHeaderW * 0.72 ||
+            (prev.text ? /^c[au(].*[:;.]\s*$/i.test(prev.text.trim()) : false);
+          if (prevIsSubHead) {
+            filtered.pop();
+            if (filtered.length >= 4) {
+              const prev2 = filtered[filtered.length - 1];
+              if (
+                (prev2.text && isEssayHeadingLine(prev2.text)) ||
+                prev2.w > earlyHeaderW * 1.06
+              ) {
+                filtered.pop();
+              }
+            }
+          } else if (prev.text && isEssayHeadingLine(prev.text)) {
+            filtered.pop();
+          }
+        }
+        break;
+      }
+      if (b.text && isEssayHeadingLine(b.text)) {
+        break;
+      }
     }
     filtered.push(b);
   }
@@ -734,6 +966,10 @@ async function extractColumnAnswers(
   if (filtered.length < 2) {
     return { answers: [], matched: false, modeLabel: 'few', rawText };
   }
+
+  // Compute typicalHeaderW STRICTLY from the pre-essay filtered MCQ lines!
+  const wSorted = filtered.map((b) => b.w).sort((a, b) => a - b);
+  const typicalHeaderW = wSorted[Math.floor(wSorted.length * 0.72)] || earlyHeaderW;
 
   // Check if this column genuinely uses alternating 2-line layout ("Câu 1:\nA\nCâu 2:\nC...")
   // Using strictly relative header width + high transition ratio (>= 60%) prevents compact
@@ -968,37 +1204,65 @@ export async function runLocalOcrOnImages(params: {
     const { dataUrl, surface } = await preprocessSurface(srcUrl, filterMode, blueSensitivity);
     if (i === 0) firstFilteredUrl = dataUrl;
 
-    // Split page into clean vertical columns (handles both 1-column & 2+ column layouts!)
-    const columns = splitSurfaceIntoColumns(surface);
-    if (columns.length > 1) {
-      rawTextParts.push(`--- Trang ${i + 1}: phát hiện ${columns.length} cột ---`);
+    const runSurfacePass = async (surf: GraySurface, labelPrefix: string) => {
+      const cols = splitSurfaceIntoColumns(surf);
+      const ans: string[] = [];
+      const texts: string[] = [];
+      const tags = new Set<string>();
+      let matchedAny = false;
+      if (cols.length > 1) {
+        texts.push(`--- Trang ${i + 1}${labelPrefix}: phát hiện ${cols.length} cột ---`);
+      }
+      for (let ci = 0; ci < cols.length; ci++) {
+        const remainingQ = Math.max(1, maxQ - sequentialAnswers.length - ans.length);
+        if (sequentialAnswers.length + ans.length >= maxQ) break;
+        const prog = Math.round(((i + (ci + 0.5) / cols.length) / params.images.length) * 100);
+        params.onProgress?.(
+          prog,
+          cols.length > 1
+            ? `Đang đọc trang ${i + 1} · cột ${ci + 1}/${cols.length}...`
+            : `Đang nhận diện từng đáp án trang ${i + 1}/${params.images.length}...`
+        );
+        const colRes = await extractColumnAnswers(worker, cols[ci], remainingQ, surf.width);
+        if (colRes.rawText.trim()) texts.push(colRes.rawText.trim());
+        if (colRes.matched) {
+          matchedAny = true;
+          tags.add(colRes.modeLabel);
+          const startQ = sequentialAnswers.length + ans.length + 1;
+          ans.push(...colRes.answers);
+          texts.push(
+            `[Tách ${colRes.modeLabel} · Cột ${ci + 1}]\n` +
+              colRes.answers.map((a, idx) => `Câu ${startQ + idx}: ${a || '?'}`).join('\n')
+          );
+        }
+      }
+      return { ans, texts, tags, matchedAny, validCount: ans.filter(Boolean).length };
+    };
+
+    let best = await runSurfacePass(surface, '');
+
+    // Automatic orientation rescue for sideways photos (e.g. EXIF=8 stripped on older WebViews)
+    if (surface.width > surface.height * 1.12 && best.validCount < 4) {
+      params.onProgress?.(
+        Math.round(((i + 0.5) / params.images.length) * 100),
+        `Ảnh trang ${i + 1} nằm ngang — đang tự xoay thẳng để đọc lại...`
+      );
+      for (const dir of ['ccw', 'cw'] as const) {
+        const rot = rotateSurface90(surface, dir);
+        const cand = await runSurfacePass(rot, dir === 'ccw' ? ' (xoay trái 90°)' : ' (xoay phải 90°)');
+        if (cand.validCount > best.validCount) {
+          best = cand;
+          if (i === 0) firstFilteredUrl = surfaceToDataUrl(rot, 0);
+        }
+        if (best.validCount >= 8) break;
+      }
     }
 
-    for (let ci = 0; ci < columns.length; ci++) {
-      const remainingQ = Math.max(1, maxQ - sequentialAnswers.length);
-      if (sequentialAnswers.length >= maxQ) break;
-
-      const prog = Math.round(((i + (ci + 0.5) / columns.length) / params.images.length) * 100);
-      params.onProgress?.(
-        prog,
-        columns.length > 1
-          ? `Đang đọc trang ${i + 1} · cột ${ci + 1}/${columns.length}...`
-          : `Đang nhận diện từng đáp án trang ${i + 1}/${params.images.length}...`
-      );
-
-      const colRes = await extractColumnAnswers(worker, columns[ci], remainingQ);
-      if (colRes.rawText.trim()) rawTextParts.push(colRes.rawText.trim());
-
-      if (colRes.matched) {
-        usedColumnOcr = true;
-        modeTags.add(colRes.modeLabel);
-        const startQ = sequentialAnswers.length + 1;
-        sequentialAnswers.push(...colRes.answers);
-        rawTextParts.push(
-          `[Tách ${colRes.modeLabel} · Cột ${ci + 1}]\n` +
-            colRes.answers.map((a, idx) => `Câu ${startQ + idx}: ${a || '?'}`).join('\n')
-        );
-      }
+    rawTextParts.push(...best.texts);
+    if (best.matchedAny) {
+      usedColumnOcr = true;
+      best.tags.forEach((t) => modeTags.add(t));
+      sequentialAnswers.push(...best.ans);
     }
   }
 
