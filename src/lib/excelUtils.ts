@@ -8,7 +8,7 @@ import {
   SaKeyItem,
   TfKeyItem,
 } from '../types';
-import { classifyScore } from './gradingEngine';
+import { classifyScore, formatWrongMcqCorrectKeys } from './gradingEngine';
 
 export interface ParsedAnswerKeyWorkbook {
   title: string;
@@ -350,6 +350,7 @@ export function exportResultsToExcel(params: {
     'Số câu đúng': r.correctCount,
     'Số câu sai': r.wrongCount,
     'Danh sách câu sai': r.wrongList.join(', '),
+    'Đáp án TN đúng': formatWrongMcqCorrectKeys(r),
     'Xếp loại': classifyScore(r.totalScore, r.maxScore),
     'Cần rà soát': r.needsReview ? 'Có' : 'Không',
     'Ghi chú': r.reviewNote,
@@ -367,7 +368,8 @@ export function exportResultsToExcel(params: {
     { wch: 11 },
     { wch: 12 },
     { wch: 11 },
-    { wch: 36 },
+    { wch: 30 },
+    { wch: 34 },
     { wch: 12 },
     { wch: 12 },
     { wch: 28 },

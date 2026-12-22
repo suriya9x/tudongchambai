@@ -221,107 +221,126 @@ function normalizeImages(body: GradeSheetBody | undefined): Array<{ data: string
 }
 
 export default async function handler(req: VercelReq, res: VercelRes) {
-  if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST');
-    res.status(405).json({ error: 'Method Not Allowed' });
-    return;
-  }
-
-  const body = (typeof req.body === 'string' ? JSON.parse(req.body) : req.body) as
-    | GradeSheetBody
-    | undefined;
-
-  const normalizedImages = normalizeImages(body);
-  if (normalizedImages.length === 0) {
-    res.status(400).json({ error: 'Thiếu dữ liệu hình ảnh bài làm.' });
-    return;
-  }
-
-  const totalBase64Len = normalizedImages.reduce((sum, img) => sum + img.data.length, 0);
-  if (totalBase64Len > 14_000_000) {
-    res.status(413).json({ error: 'Tổng dung lượng các trang ảnh vượt quá giới hạn cho phép.' });
-    return;
-  }
-
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    res.status(500).json({
-      error: 'Chưa cấu hình GEMINI_API_KEY trong Environment Variables trên Vercel.',
-    });
-    return;
-  }
-
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
-
-  const { prompt, hasEssay } = buildCompactPrompt(body!, normalizedImages.length);
-
-  const inputBlocks: Array<
-    | { type: 'image'; mime_type: string; data: string }
-    | { type: 'text'; text: string }
-  > = [];
-  normalizedImages.forEach((img, idx) => {
-    if (normalizedImages.length > 1) {
-      inputBlocks.push({ type: 'text', text: `[Trang ${idx + 1}/${normalizedImages.length}]` });
+  try {
+    if (req.method !== 'POST') {
+      res.setHeader('Allow', 'POST');
+      res.status(405).json({ error: 'Method Not Allowed' });
+      return;
     }
-    inputBlocks.push({
-      type: 'image',
-      mime_type: img.mimeType,
-      data: img.data,
-    });
-  });
-  inputBlocks.push({ type: 'text', text: prompt });
 
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 2; attempt++) {
+    let body: GradeSheetBody | undefined;
     try {
-      const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        system_instruction:
-          'Bạn là bộ đọc OMR/OCR phiếu trả lời thi học sinh Việt Nam. Chỉ xuất JSON chuẩn theo schema, ngắn gọn tối đa để tiết kiệm token.',
-        input: inputBlocks,
-        generation_config: {
-          thinking_level: hasEssay ? 'low' : 'minimal',
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: getResponseSchema(),
-        },
-        store: false,
-      });
+      body = (typeof req.body === 'string' ? JSON.parse(req.body) : req.body) as
+        | GradeSheetBody
+        | undefined;
+    } catch {
+      res.status(400).json({ error: 'Dữ liệu gửi lên không đúng định dạng JSON.' });
+      return;
+    }
 
-      const text = interaction.output_text?.trim();
-      if (!text) {
-        throw new Error('EMPTY_MODEL_OUTPUT');
-      }
+    const normalizedImages = normalizeImages(body);
+    if (normalizedImages.length === 0) {
+      res.status(400).json({ error: 'Thiếu dữ liệu hình ảnh bài làm.' });
+      return;
+    }
 
-      const parsed = JSON.parse(text);
-      const usage = extractUsage(interaction);
-
-      res.status(200).json({
-        ...parsed,
-        usage,
+    const totalBase64Len = normalizedImages.reduce((sum, img) => sum + img.data.length, 0);
+    if (totalBase64Len > 14_000_000) {
+      res.status(413).json({
+        error: 'Tổng dung lượng các trang ảnh vượt quá giới hạn. Hãy chọn chế độ nén Siêu nhanh.',
       });
       return;
-    } catch (err) {
-      lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const status = (err as { status?: number })?.status;
-      if (
-        attempt === 0 &&
-        (status === 429 || status === 503 || msg.includes('503') || msg.includes('RESOURCE_EXHAUSTED'))
-      ) {
-        await sleep(1200);
-        continue;
-      }
-      break;
     }
-  }
 
-  console.error('[vercel api/grade-sheet] Error:', lastError);
-  const mapped = mapGeminiError(lastError);
-  res.status(mapped.status).json({ error: mapped.message });
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      res.status(500).json({
+        error: 'Chưa cấu hình GEMINI_API_KEY trong Environment Variables trên Vercel.',
+      });
+      return;
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+
+    const { prompt, hasEssay } = buildCompactPrompt(body!, normalizedImages.length);
+
+    const inputBlocks: Array<
+      | { type: 'image'; mime_type: string; data: string }
+      | { type: 'text'; text: string }
+    > = [];
+    normalizedImages.forEach((img, idx) => {
+      if (normalizedImages.length > 1) {
+        inputBlocks.push({ type: 'text', text: `[Trang ${idx + 1}/${normalizedImages.length}]` });
+      }
+      inputBlocks.push({
+        type: 'image',
+        mime_type: img.mimeType,
+        data: img.data,
+      });
+    });
+    inputBlocks.push({ type: 'text', text: prompt });
+
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const interaction = await ai.interactions.create({
+          model: 'gemini-helium',
+          system_instruction:
+            'Bạn là bộ đọc OMR/OCR phiếu trả lời thi học sinh Việt Nam. Chỉ xuất JSON chuẩn theo schema, ngắn gọn tối đa để tiết kiệm token.',
+          input: inputBlocks,
+          generation_config: {
+            thinking_level: hasEssay ? 'low' : 'minimal',
+          },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: getResponseSchema(),
+          },
+          store: false,
+        });
+
+        const rawText = interaction.output_text?.trim();
+        if (!rawText) {
+          throw new Error('EMPTY_MODEL_OUTPUT');
+        }
+        const cleaned = rawText
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/, '')
+          .trim();
+
+        const parsed = JSON.parse(cleaned);
+        const usage = extractUsage(interaction);
+
+        res.status(200).json({
+          ...parsed,
+          usage,
+        });
+        return;
+      } catch (err) {
+        lastError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const status = (err as { status?: number })?.status;
+        if (
+          attempt === 0 &&
+          (status === 429 || status === 503 || msg.includes('503') || msg.includes('RESOURCE_EXHAUSTED'))
+        ) {
+          await sleep(1200);
+          continue;
+        }
+        break;
+      }
+    }
+
+    console.error('[vercel api/grade-sheet] Error:', lastError);
+    const mapped = mapGeminiError(lastError);
+    res.status(mapped.status).json({ error: mapped.message });
+  } catch (fatal) {
+    console.error('[vercel api/grade-sheet] Fatal:', fatal);
+    res.status(500).json({
+      error: 'Lỗi xử lý trên máy chủ. Nếu gửi nhiều trang ảnh, hãy giảm số trang hoặc dùng chế độ nén Siêu nhanh.',
+    });
+  }
 }

@@ -16,7 +16,11 @@ import {
   StudentAnswersMap,
   EssayFeedbackItem,
 } from '../types';
-import { classifyScore, evaluateStudentSheet } from '../lib/gradingEngine';
+import {
+  classifyScore,
+  evaluateStudentSheet,
+  formatWrongMcqCorrectKeys,
+} from '../lib/gradingEngine';
 
 interface ResultsViewProps {
   ownerId: string;
@@ -364,12 +368,15 @@ export function ResultsView({
                   <th className="py-3 px-3 text-right">Điểm TL</th>
                   <th className="py-3 px-3 text-right">Tổng</th>
                   <th className="py-3 px-4">Các câu sai</th>
+                  <th className="py-3 px-4">Đáp án TN đúng</th>
                   <th className="py-3 px-3">Trạng thái</th>
                   <th className="py-3 px-3 text-right">Thao tác</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filtered.map((r) => (
+                {filtered.map((r) => {
+                  const mcqCorrectStr = formatWrongMcqCorrectKeys(r);
+                  return (
                   <tr
                     key={r.id}
                     onClick={() => openEditor(r)}
@@ -389,8 +396,11 @@ export function ResultsView({
                     <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-slate-900">
                       {r.totalScore.toFixed(2)}
                     </td>
-                    <td className="py-2.5 px-4 text-xs text-rose-700 max-w-[260px] truncate">
+                    <td className="py-2.5 px-4 text-xs text-rose-700 max-w-[220px] truncate" title={r.wrongList.join(', ')}>
                       {r.wrongList.length > 0 ? r.wrongList.join(', ') : 'Đúng hết'}
+                    </td>
+                    <td className="py-2.5 px-4 text-xs font-mono text-teal-800 max-w-[240px] truncate" title={mcqCorrectStr}>
+                      {mcqCorrectStr || '—'}
                     </td>
                     <td className="py-2.5 px-3 text-xs whitespace-nowrap">
                       {r.needsReview ? (
@@ -419,14 +429,17 @@ export function ResultsView({
                       </button>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
 
           {/* Mobile Touch-Friendly Card List */}
           <div className="md:hidden bg-white border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden">
-            {filtered.map((r) => (
+            {filtered.map((r) => {
+              const mcqCorrectStr = formatWrongMcqCorrectKeys(r);
+              return (
               <button
                 key={r.id}
                 type="button"
@@ -448,7 +461,12 @@ export function ResultsView({
                   </p>
                   {r.wrongList.length > 0 && (
                     <p className="text-xs text-rose-700 mt-0.5 truncate">
-                      {r.wrongList.join(', ')}
+                      Sai: {r.wrongList.join(', ')}
+                    </p>
+                  )}
+                  {mcqCorrectStr && (
+                    <p className="text-xs font-mono text-teal-800 mt-0.5 truncate">
+                      Đáp án TN đúng: {mcqCorrectStr}
                     </p>
                   )}
                 </div>
@@ -462,7 +480,8 @@ export function ResultsView({
                 </div>
                 <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
               </button>
-            ))}
+              );
+            })}
           </div>
         </>
       )}

@@ -289,12 +289,15 @@ async function startServer() {
           store: false,
         });
 
-        const text = interaction.output_text?.trim();
-        if (!text) {
+        const rawText = interaction.output_text?.trim();
+        if (!rawText) {
           throw new Error('EMPTY_MODEL_OUTPUT');
         }
-
-        const parsed = JSON.parse(text);
+        const cleaned = rawText
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/, '')
+          .trim();
+        const parsed = JSON.parse(cleaned);
         const usage = extractUsage(interaction);
 
         res.json({

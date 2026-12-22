@@ -116,3 +116,45 @@ export async function compressExamImage(
     height,
   };
 }
+
+/**
+ * Re-compresses an already compressed JPEG base64 string to a smaller dimension/quality
+ * when bundling multiple pages into one request so serverless body limits (4.5 MB) are respected.
+ */
+export async function recompressBase64(
+  base64: string,
+  mimeType: string,
+  maxDim: number,
+  quality: number
+): Promise<{ base64: string; mimeType: string; size: number }> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const srcW = img.naturalWidth || img.width;
+      const srcH = img.naturalHeight || img.height;
+      const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+      const width = Math.max(1, Math.round(srcW * scale));
+      const height = Math.max(1, Math.round(srcH * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        reject(new Error('Không thể nén lại ảnh.'));
+        return;
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
+      ctx.drawImage(img, 0, 0, width, height);
+      const outUrl = canvas.toDataURL('image/jpeg', quality);
+      const outBase64 = outUrl.split(',')[1] || '';
+      resolve({
+        base64: outBase64,
+        mimeType: 'image/jpeg',
+        size: Math.round((outBase64.length * 3) / 4),
+      });
+    };
+    img.onerror = () => reject(new Error('Không thể đọc lại ảnh để nén.'));
+    img.src = `data:${mimeType || 'image/jpeg'};base64,${base64}`;
+  });
+}

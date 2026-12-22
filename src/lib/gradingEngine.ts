@@ -262,3 +262,15 @@ export function classifyScore(score: number, maxScore: number): string {
   if (ratio >= 0.5) return 'Đạt';
   return 'Cần ôn tập';
 }
+
+/**
+ * Formats the correct answer keys ONLY for wrong standard multiple-choice (MCQ) questions.
+ * Example: "C3: B, C7: D, C14: A"
+ */
+export function formatWrongMcqCorrectKeys(result: Pick<GradingResultData, 'wrongDetails'>): string {
+  const items = (result.wrongDetails || []).filter(
+    (wd) => wd.kind === 'MCQ' && wd.correctAns && wd.correctAns.trim() !== ''
+  );
+  if (items.length === 0) return '';
+  return items.map((wd) => `${wd.q}: ${wd.correctAns}`).join(', ');
+}

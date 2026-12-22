@@ -21,9 +21,61 @@ import {
   GradingResultData,
   ParsedAiSheet,
 } from '../types';
-import { compressExamImage, formatBytes, getPresetMeta } from '../lib/imageCompressor';
-import { aiSheetToAnswersMap, evaluateStudentSheet } from '../lib/gradingEngine';
+import {
+  compressExamImage,
+  formatBytes,
+  getPresetMeta,
+  recompressBase64,
+} from '../lib/imageCompressor';
+import {
+  aiSheetToAnswersMap,
+  evaluateStudentSheet,
+  formatWrongMcqCorrectKeys,
+} from '../lib/gradingEngine';
 import { makeSafeId } from '../lib/firebase';
+
+const MAX_MULTI_PAGE_BASE64_BYTES = 3_200_000;
+
+async function parseApiResponse(res: Response): Promise<{ ok: boolean; data?: ParsedAiSheet; error?: string }> {
+  const rawText = await res.text();
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null;
+  } catch {
+    parsed = null;
+  }
+
+  if (!res.ok) {
+    if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+      return { ok: false, error: parsed.error };
+    }
+    if (res.status === 413) {
+      return {
+        ok: false,
+        error: 'Tổng dung lượng ảnh quá lớn (413). Hãy giảm số trang hoặc chọn chế độ nén Siêu nhanh.',
+      };
+    }
+    if (res.status === 504 || res.status === 502) {
+      return {
+        ok: false,
+        error: 'Máy chủ xử lý quá thời gian chờ. Hãy giảm số trang gửi cùng lúc hoặc thử lại.',
+      };
+    }
+    return {
+      ok: false,
+      error: `Máy chủ trả lỗi (${res.status}). Hãy thử lại với ảnh nhỏ hơn hoặc chế độ nén Siêu nhanh.`,
+    };
+  }
+
+  if (!parsed) {
+    return {
+      ok: false,
+      error: 'Phản hồi từ máy chủ không đúng định dạng dữ liệu. Vui lòng thử lại.',
+    };
+  }
+
+  return { ok: true, data: parsed as unknown as ParsedAiSheet };
+}
 
 type GradeMode = 'batch' | 'single';
 
@@ -173,14 +225,29 @@ export function BatchGradeView({
     const refVersion = activeExam.versions[refCode] || Object.values(activeExam.versions)[0];
 
     try {
+      // Adaptive compression so multi-page payloads always fit safely within Vercel 4.5MB limit
+      let preparedImages = readyPages.map((p) => ({
+        base64: p.compressedBase64!,
+        mimeType: p.mimeType || 'image/jpeg',
+      }));
+      let totalLen = preparedImages.reduce((sum, img) => sum + img.base64.length, 0);
+      if (totalLen > MAX_MULTI_PAGE_BASE64_BYTES) {
+        preparedImages = await Promise.all(
+          preparedImages.map((img) => recompressBase64(img.base64, img.mimeType, 1080, 0.62))
+        );
+        totalLen = preparedImages.reduce((sum, img) => sum + img.base64.length, 0);
+      }
+      if (totalLen > MAX_MULTI_PAGE_BASE64_BYTES) {
+        preparedImages = await Promise.all(
+          preparedImages.map((img) => recompressBase64(img.base64, img.mimeType, 920, 0.54))
+        );
+      }
+
       const res = await fetch('/api/grade-sheet', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          images: readyPages.map((p) => ({
-            base64: p.compressedBase64,
-            mimeType: p.mimeType || 'image/jpeg',
-          })),
+          images: preparedImages,
           mcqCount: activeExam.mcqCount,
           tfCount: activeExam.tfCount,
           saCount: activeExam.saCount,
@@ -189,12 +256,12 @@ export function BatchGradeView({
         }),
       });
 
-      const payload = await res.json();
-      if (!res.ok) {
-        throw new Error(payload?.error || `Lỗi máy chủ (${res.status})`);
+      const parsedRes = await parseApiResponse(res);
+      if (!parsedRes.ok || !parsedRes.data) {
+        throw new Error(parsedRes.error || `Lỗi máy chủ (${res.status})`);
       }
 
-      const aiData = payload as ParsedAiSheet;
+      const aiData = parsedRes.data;
       const detectedCode = (aiData.examCode || '').trim();
       const matchedVersion =
         activeExam.versions[detectedCode] ||
@@ -299,12 +366,12 @@ export function BatchGradeView({
         }),
       });
 
-      const payload = await res.json();
-      if (!res.ok) {
-        throw new Error(payload?.error || `Lỗi máy chủ (${res.status})`);
+      const parsedRes = await parseApiResponse(res);
+      if (!parsedRes.ok || !parsedRes.data) {
+        throw new Error(parsedRes.error || `Lỗi máy chủ (${res.status})`);
       }
 
-      const aiData = payload as ParsedAiSheet;
+      const aiData = parsedRes.data;
       const detectedCode = (aiData.examCode || '').trim();
       const matchedVersion =
         activeExam.versions[detectedCode] ||
@@ -835,13 +902,23 @@ export function BatchGradeView({
                 </div>
               </div>
 
-              <div className="pt-3 border-t border-slate-200 text-sm">
-                <span className="font-medium text-slate-700">Các câu sai: </span>
-                <span className="text-rose-700 font-mono">
-                  {singleResult.result.wrongList.length > 0
-                    ? singleResult.result.wrongList.join(', ')
-                    : 'Không có (Đúng toàn bộ)'}
-                </span>
+              <div className="pt-3 border-t border-slate-200 space-y-1.5 text-sm">
+                <div>
+                  <span className="font-medium text-slate-700">Các câu sai: </span>
+                  <span className="text-rose-700 font-mono">
+                    {singleResult.result.wrongList.length > 0
+                      ? singleResult.result.wrongList.join(', ')
+                      : 'Không có (Đúng toàn bộ)'}
+                  </span>
+                </div>
+                {formatWrongMcqCorrectKeys(singleResult.result) && (
+                  <div>
+                    <span className="font-medium text-slate-700">Đáp án TN đúng: </span>
+                    <span className="text-teal-800 font-mono font-medium">
+                      {formatWrongMcqCorrectKeys(singleResult.result)}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {singleResult.result.essayFeedback.length > 0 && (
