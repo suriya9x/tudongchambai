@@ -257,6 +257,12 @@ function MainApp() {
   async function handleRegradeClass(exam: ExamWithVersions) {
     if (!selectedClassId || results.length === 0) return;
     const recalculated = results.map((r) => {
+      if (
+        r.reviewNote.includes('Nhập điểm thủ công') &&
+        Object.keys(r.studentAnswers || {}).length === 0
+      ) {
+        return r;
+      }
       const version =
         exam.versions[r.examCode] || Object.values(exam.versions)[0];
       if (!version) return r;
@@ -389,6 +395,10 @@ function MainApp() {
             onSelectClass={setSelectedClassId}
             onExportClass={handleExportClass}
             onExportAllClasses={handleExportAllClasses}
+            onSaveResult={async (item) => {
+              await handleSaveNewResult(item);
+              showToast(`Đã thêm kết quả của ${item.studentName}.`);
+            }}
             onUpdateResult={handleUpdateResult}
             onDeleteResult={handleDeleteResult}
           />
