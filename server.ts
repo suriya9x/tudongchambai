@@ -33,12 +33,13 @@ interface GradeSheetBody {
   preferredModel?: string;
 }
 
-type PreferredModelId = 'auto' | 'gemini-helium' | 'gemini-3.5-flash-lite' | 'groq' | 'openrouter';
+type PreferredModelId = 'auto' | 'gemini-helium' | 'gemini-3.5-flash-lite' | 'deepseek' | 'groq' | 'openrouter';
 
 const ALLOWED_PREFERRED_MODELS = new Set<PreferredModelId>([
   'auto',
   'gemini-helium',
   'gemini-3.5-flash-lite',
+  'deepseek',
   'groq',
   'openrouter',
 ]);
@@ -52,14 +53,15 @@ function normalizePreferredModel(raw: unknown): PreferredModelId {
 
 function getProvidersList() {
   const hasGemini = Boolean(process.env.GEMINI_API_KEY);
+  const hasDeepSeek = Boolean(process.env.DEEPSEEK_API_KEY);
   const hasGroq = Boolean(process.env.GROQ_API_KEY);
   const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
   return [
     {
       id: 'auto',
       label: 'Tự động (khuyên dùng)',
-      desc: 'Tự ưu tiên Gemini Helium, chuyển Flash Lite / dự phòng khi chạm hạn mức',
-      available: hasGemini || hasGroq || hasOpenRouter,
+      desc: 'Tự ưu tiên Gemini Helium, chuyển Flash Lite / DeepSeek / dự phòng khi chạm hạn mức',
+      available: hasGemini || hasDeepSeek || hasGroq || hasOpenRouter,
     },
     {
       id: 'gemini-helium',
@@ -72,6 +74,14 @@ function getProvidersList() {
       label: 'Gemini 3.5 Flash Lite',
       desc: 'Nhanh, có hạn mức miễn phí riêng với Helium',
       available: hasGemini,
+    },
+    {
+      id: 'deepseek',
+      label: 'DeepSeek Vision',
+      desc: hasDeepSeek
+        ? `Model: ${process.env.DEEPSEEK_VISION_MODEL || 'deepseek-flash'}`
+        : 'Chưa cấu hình DEEPSEEK_API_KEY trên máy chủ',
+      available: hasDeepSeek,
     },
     {
       id: 'groq',
@@ -309,7 +319,7 @@ function mapGeminiError(error: unknown): { status: number; message: string; dail
       status: 429,
       dailyQuota: isDaily,
       message: isDaily
-        ? 'Các model Gemini miễn phí đã hết hạn mức hôm nay. Bạn có thể cấu hình thêm GROQ_API_KEY hoặc OPENROUTER_API_KEY (miễn phí) trong biến môi trường, hoặc bật thanh toán cho Gemini API.'
+        ? 'Các model Gemini miễn phí đã hết hạn mức hôm nay. Bạn có thể cấu hình thêm DEEPSEEK_API_KEY, GROQ_API_KEY hoặc OPENROUTER_API_KEY trong biến môi trường, hoặc bật thanh toán cho Gemini API.'
         : 'Đang chạm giới hạn tốc độ gọi API theo phút (429). Hệ thống sẽ tự động giãn cách và thử lại — hoặc giảm luồng song song về 1.',
     };
   }
@@ -375,27 +385,41 @@ async function callOpenAiCompatibleVision(params: {
   });
   content.push({ type: 'text', text: params.prompt });
 
-  const resp = await fetch(params.url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${params.apiKey}`,
-      ...(params.extraHeaders || {}),
-    },
-    body: JSON.stringify({
-      model: params.model,
-      messages: [
-        {
-          role: 'system',
-          content:
-            'Bạn là chuyên gia OCR bài thi viết tay và phiếu trắc nghiệm Việt Nam. Bỏ qua chữ thấm ngược mờ từ mặt sau. Chỉ trả về JSON hợp lệ, không kèm giải thích.',
-        },
-        { role: 'user', content },
-      ],
-      temperature: 0,
-      response_format: { type: 'json_object' },
-    }),
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 24_000);
+  let resp: Response;
+  try {
+    resp = await fetch(params.url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.apiKey}`,
+        ...(params.extraHeaders || {}),
+      },
+      body: JSON.stringify({
+        model: params.model,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Bạn là chuyên gia OCR bài thi viết tay và phiếu trắc nghiệm Việt Nam. Bỏ qua chữ thấm ngược mờ từ mặt sau. Chỉ trả về một đối tượng JSON hợp lệ đúng mẫu: {"studentName":"","studentCode":"","examCode":"","mcq":[{"q":1,"a":"A"}],"tf":[],"sa":[],"uncertain":[],"confidenceNote":""}. Không kèm markdown hay giải thích.',
+          },
+          { role: 'user', content },
+        ],
+        temperature: 0,
+        max_tokens: 2048,
+        response_format: { type: 'json_object' },
+      }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('DEADLINE_EXCEEDED: provider timed out');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+  }
 
   if (!resp.ok) {
     const errText = await resp.text().catch(() => '');
@@ -489,6 +513,18 @@ async function runWithProviderFallback(params: {
     ]);
   };
 
+  const tryDeepSeek = async () => {
+    params.onProgress?.();
+    const dsRes = await callOpenAiCompatibleVision({
+      url: 'https://api.deepseek.com/chat/completions',
+      apiKey: process.env.DEEPSEEK_API_KEY!,
+      model: process.env.DEEPSEEK_VISION_MODEL || 'deepseek-flash',
+      prompt: params.prompt,
+      images: params.images,
+    });
+    return { ...dsRes, provider: 'deepseek' };
+  };
+
   const tryGroq = async () => {
     params.onProgress?.();
     const groqRes = await callOpenAiCompatibleVision({
@@ -517,6 +553,7 @@ async function runWithProviderFallback(params: {
   // Build ordered attempt list honoring user's selected preferredModel first
   const attempts: Array<{ id: string; run: () => Promise<{ data: Record<string, unknown>; usage: { inputTokens?: number; outputTokens?: number }; provider: string }> }> = [];
   const hasGemini = Boolean(process.env.GEMINI_API_KEY);
+  const hasDeepSeek = Boolean(process.env.DEEPSEEK_API_KEY);
   const hasGroq = Boolean(process.env.GROQ_API_KEY);
   const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
 
@@ -524,6 +561,8 @@ async function runWithProviderFallback(params: {
     if (attempts.some((a) => a.id === id)) return;
     if ((id === 'gemini-helium' || id === 'gemini-3.5-flash-lite') && hasGemini) {
       attempts.push({ id, run: () => tryGeminiModel(id) });
+    } else if (id === 'deepseek' && hasDeepSeek) {
+      attempts.push({ id, run: tryDeepSeek });
     } else if (id === 'groq' && hasGroq) {
       attempts.push({ id, run: tryGroq });
     } else if (id === 'openrouter' && hasOpenRouter) {
@@ -534,6 +573,7 @@ async function runWithProviderFallback(params: {
   if (preferred !== 'auto') pushIf(preferred);
   pushIf('gemini-helium');
   pushIf('gemini-3.5-flash-lite');
+  pushIf('deepseek');
   pushIf('groq');
   pushIf('openrouter');
 
@@ -548,6 +588,7 @@ async function runWithProviderFallback(params: {
         isRateLimitError(err) ||
         msg.includes('DEADLINE_EXCEEDED') ||
         msg.includes('EMPTY_MODEL_OUTPUT') ||
+        attempt.id === 'deepseek' ||
         attempt.id === 'groq' ||
         attempt.id === 'openrouter'
       ) {
@@ -558,7 +599,7 @@ async function runWithProviderFallback(params: {
     }
   }
 
-  throw lastError || new Error('Chưa cấu hình GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY.');
+  throw lastError || new Error('Chưa cấu hình GEMINI_API_KEY / DEEPSEEK_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY.');
 }
 
 async function startServer() {
@@ -587,9 +628,14 @@ async function startServer() {
       return;
     }
 
-    if (!process.env.GEMINI_API_KEY && !process.env.GROQ_API_KEY && !process.env.OPENROUTER_API_KEY) {
+    if (
+      !process.env.GEMINI_API_KEY &&
+      !process.env.DEEPSEEK_API_KEY &&
+      !process.env.GROQ_API_KEY &&
+      !process.env.OPENROUTER_API_KEY
+    ) {
       res.status(500).json({
-        error: 'Chưa cấu hình khóa API đọc ảnh trên máy chủ (GEMINI_API_KEY, GROQ_API_KEY hoặc OPENROUTER_API_KEY).',
+        error: 'Chưa cấu hình khóa API đọc ảnh trên máy chủ (GEMINI_API_KEY, DEEPSEEK_API_KEY, GROQ_API_KEY hoặc OPENROUTER_API_KEY).',
       });
       return;
     }

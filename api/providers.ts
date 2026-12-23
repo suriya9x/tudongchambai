@@ -16,6 +16,7 @@ export default function handler(req: VercelReq, res: VercelRes) {
   }
 
   const hasGemini = Boolean(process.env.GEMINI_API_KEY);
+  const hasDeepSeek = Boolean(process.env.DEEPSEEK_API_KEY);
   const hasGroq = Boolean(process.env.GROQ_API_KEY);
   const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
 
@@ -24,8 +25,8 @@ export default function handler(req: VercelReq, res: VercelRes) {
       {
         id: 'auto',
         label: 'Tự động (khuyên dùng)',
-        desc: 'Tự ưu tiên Gemini Helium, chuyển Flash Lite / dự phòng khi chạm hạn mức',
-        available: hasGemini || hasGroq || hasOpenRouter,
+        desc: 'Tự ưu tiên Gemini Helium, chuyển Flash Lite / DeepSeek / dự phòng khi chạm hạn mức',
+        available: hasGemini || hasDeepSeek || hasGroq || hasOpenRouter,
       },
       {
         id: 'gemini-helium',
@@ -38,6 +39,14 @@ export default function handler(req: VercelReq, res: VercelRes) {
         label: 'Gemini 3.5 Flash Lite',
         desc: 'Nhanh, có hạn mức miễn phí riêng với Helium',
         available: hasGemini,
+      },
+      {
+        id: 'deepseek',
+        label: 'DeepSeek Vision',
+        desc: hasDeepSeek
+          ? `Model: ${process.env.DEEPSEEK_VISION_MODEL || 'deepseek-flash'}`
+          : 'Chưa cấu hình DEEPSEEK_API_KEY trên Vercel',
+        available: hasDeepSeek,
       },
       {
         id: 'groq',

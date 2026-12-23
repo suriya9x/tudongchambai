@@ -45,7 +45,7 @@ import { makeSafeId } from '../lib/firebase';
 const MAX_MULTI_PAGE_BASE64_BYTES = 2_600_000;
 
 type GradingEngine = 'local_ocr' | 'ai';
-type PreferredAiModel = 'auto' | 'gemini-helium' | 'gemini-3.5-flash-lite' | 'groq' | 'openrouter';
+type PreferredAiModel = 'auto' | 'gemini-helium' | 'gemini-3.5-flash-lite' | 'deepseek' | 'groq' | 'openrouter';
 
 interface ProviderOption {
   id: PreferredAiModel;
@@ -58,7 +58,7 @@ const DEFAULT_AI_PROVIDERS: ProviderOption[] = [
   {
     id: 'auto',
     label: 'Tự động (khuyên dùng)',
-    desc: 'Tự ưu tiên Gemini Helium, chuyển Flash Lite / dự phòng khi chạm hạn mức',
+    desc: 'Tự ưu tiên Gemini Helium, chuyển Flash Lite / DeepSeek / dự phòng khi chạm hạn mức',
     available: true,
   },
   {
@@ -72,6 +72,12 @@ const DEFAULT_AI_PROVIDERS: ProviderOption[] = [
     label: 'Gemini 3.5 Flash Lite',
     desc: 'Nhanh, có hạn mức miễn phí riêng với Helium',
     available: true,
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek Vision',
+    desc: 'Chưa cấu hình DEEPSEEK_API_KEY trên máy chủ',
+    available: false,
   },
   {
     id: 'groq',
@@ -93,6 +99,8 @@ function getProviderDisplayLabel(provider?: string): string {
       return 'Gemini Helium';
     case 'gemini-3.5-flash-lite':
       return 'Gemini 3.5 Flash Lite';
+    case 'deepseek':
+      return 'DeepSeek Vision';
     case 'groq':
       return 'Groq Vision';
     case 'openrouter':
@@ -374,6 +382,7 @@ export function BatchGradeView({
         saved === 'auto' ||
         saved === 'gemini-helium' ||
         saved === 'gemini-3.5-flash-lite' ||
+        saved === 'deepseek' ||
         saved === 'groq' ||
         saved === 'openrouter'
       ) {
