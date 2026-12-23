@@ -11,6 +11,16 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+/**
+ * Rounds a score to 1 decimal place using half-up rounding
+ * (e.g., 5.5 -> 5.5, 2.75 -> 2.8, 8.05 -> 8.1, 5.65 -> 5.7, 1.15 -> 1.2).
+ */
+export function roundScoreOneDecimal(score: number): number {
+  if (!Number.isFinite(score)) return 0;
+  const sign = score < 0 ? -1 : 1;
+  return (sign * Math.floor(Math.abs(score) * 10 + 0.5 + 1e-9)) / 10;
+}
+
 export function normalizeTfString(raw: string): string {
   const s = (raw || '')
     .toUpperCase()

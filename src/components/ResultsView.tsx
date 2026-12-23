@@ -22,6 +22,7 @@ import {
   classifyScore,
   evaluateStudentSheet,
   formatWrongMcqCorrectKeys,
+  roundScoreOneDecimal,
 } from '../lib/gradingEngine';
 import { makeSafeId } from '../lib/firebase';
 import { TemplateExportModal } from './TemplateExportModal';
@@ -639,6 +640,7 @@ export function ResultsView({
                   <th className="py-3 px-3 text-right">Điểm TN</th>
                   <th className="py-3 px-3 text-right">Điểm TL</th>
                   <th className="py-3 px-3 text-right">Tổng</th>
+                  <th className="py-3 px-3 text-right">Tổng làm tròn</th>
                   <th className="py-3 px-4">Các câu sai</th>
                   <th className="py-3 px-4">Đáp án TN đúng</th>
                   <th className="py-3 px-3">Trạng thái</th>
@@ -667,6 +669,9 @@ export function ResultsView({
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-slate-900">
                       {r.totalScore.toFixed(2)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-teal-800">
+                      {roundScoreOneDecimal(r.totalScore).toFixed(1)}
                     </td>
                     <td className="py-2.5 px-4 text-xs text-rose-700 max-w-[220px] truncate" title={isManualResult(r) ? 'Nhập thủ công' : r.wrongList.join(', ')}>
                       {isManualResult(r) ? (
@@ -755,11 +760,11 @@ export function ResultsView({
                     )}
                   </div>
                   <div className="text-right shrink-0">
-                    <p className="text-lg font-mono font-bold text-slate-900 tabular-nums">
-                      {r.totalScore.toFixed(2)}
+                    <p className="text-lg font-mono font-bold text-teal-800 tabular-nums">
+                      {roundScoreOneDecimal(r.totalScore).toFixed(1)}
                     </p>
-                    <p className="text-[11px] text-slate-500">
-                      {classifyScore(r.totalScore, r.maxScore)}
+                    <p className="text-[11px] text-slate-500 font-mono tabular-nums">
+                      Gốc {r.totalScore.toFixed(2)} · {classifyScore(r.totalScore, r.maxScore)}
                     </p>
                   </div>
                   <button

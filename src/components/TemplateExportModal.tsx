@@ -29,6 +29,7 @@ import {
   ScoreValueType,
   TemplateMatchPreview,
 } from '../lib/templateExcel';
+import { roundScoreOneDecimal } from '../lib/gradingEngine';
 
 interface TemplateExportModalProps {
   ownerId: string;
@@ -689,7 +690,8 @@ export function TemplateExportModal({
                         onChange={(e) => setScoreType(e.target.value as ScoreValueType)}
                         className="w-full px-2.5 py-2 text-xs border border-slate-300 rounded-lg bg-white min-h-[40px]"
                       >
-                        <option value="total">Tổng điểm (mặc định)</option>
+                        <option value="total">Tổng làm tròn — 1 số thập phân (mặc định)</option>
+                        <option value="total_exact">Tổng điểm gốc (2 số thập phân)</option>
                         <option value="mcq">Chỉ điểm trắc nghiệm</option>
                         <option value="essay">Chỉ điểm tự luận</option>
                       </select>
@@ -731,7 +733,7 @@ export function TemplateExportModal({
                     </p>
                     <p className="leading-relaxed">
                       {preview.unmatchedResults
-                        .map((r) => `${r.studentName} (${r.totalScore.toFixed(2)}đ)`)
+                        .map((r) => `${r.studentName} (${roundScoreOneDecimal(r.totalScore).toFixed(1)}đ)`)
                         .join(', ')}
                     </p>
                   </div>
@@ -747,6 +749,7 @@ export function TemplateExportModal({
                           <th className="py-2 px-3">Trạng thái khớp</th>
                           <th className="py-2 px-3 text-right">
                             Điểm cột {targetColLetter}
+                            {scoreType === 'total' ? ' (làm tròn)' : ''}
                           </th>
                         </tr>
                       </thead>
@@ -789,7 +792,9 @@ export function TemplateExportModal({
                               <td className="py-2 px-3 text-right font-mono tabular-nums">
                                 {row.scoreToWrite !== null ? (
                                   <span className="font-bold text-teal-800">
-                                    {row.scoreToWrite.toFixed(2)}
+                                    {scoreType === 'total'
+                                      ? row.scoreToWrite.toFixed(1)
+                                      : row.scoreToWrite.toFixed(2)}
                                   </span>
                                 ) : (
                                   <span className="text-slate-400">Để trống</span>

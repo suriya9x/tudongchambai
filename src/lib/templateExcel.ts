@@ -1,8 +1,9 @@
 import ExcelJS from 'exceljs';
 import * as XLSX from 'xlsx';
 import { GradingResultData } from '../types';
+import { roundScoreOneDecimal } from './gradingEngine';
 
-export type ScoreValueType = 'total' | 'mcq' | 'essay';
+export type ScoreValueType = 'total' | 'total_exact' | 'mcq' | 'essay';
 
 export interface TemplateColumnOption {
   col: number; // 1-indexed
@@ -368,13 +369,10 @@ export async function inspectTemplateWorkbook(
 }
 
 function pickScoreValue(result: GradingResultData, scoreType: ScoreValueType): number {
-  const val =
-    scoreType === 'mcq'
-      ? result.mcqScore
-      : scoreType === 'essay'
-        ? result.essayScore
-        : result.totalScore;
-  return Math.round(val * 100) / 100;
+  if (scoreType === 'mcq') return Math.round(result.mcqScore * 100) / 100;
+  if (scoreType === 'essay') return Math.round(result.essayScore * 100) / 100;
+  if (scoreType === 'total_exact') return Math.round(result.totalScore * 100) / 100;
+  return roundScoreOneDecimal(result.totalScore);
 }
 
 export async function buildTemplateMatchPreview(params: {
