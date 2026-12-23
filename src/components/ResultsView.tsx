@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Save,
   Plus,
+  FileSpreadsheet,
 } from 'lucide-react';
 import {
   ClassGroupData,
@@ -23,6 +24,7 @@ import {
   formatWrongMcqCorrectKeys,
 } from '../lib/gradingEngine';
 import { makeSafeId } from '../lib/firebase';
+import { TemplateExportModal } from './TemplateExportModal';
 
 const MANUAL_TAG = 'Nhập điểm thủ công';
 
@@ -92,6 +94,9 @@ export function ResultsView({
   const [addNote, setAddNote] = useState('');
   const [addingResult, setAddingResult] = useState(false);
   const [addError, setAddError] = useState('');
+
+  // In-app Template Export Modal
+  const [showTemplateModal, setShowTemplateModal] = useState(false);
 
   // In-app Delete Confirmation
   const [deleteTarget, setDeleteTarget] = useState<GradingResultData | null>(null);
@@ -465,6 +470,15 @@ export function ResultsView({
           >
             <Download className="w-4 h-4" />
             <span>{exportingAll ? 'Đang gom 20 lớp...' : 'Xuất tất cả lớp'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowTemplateModal(true)}
+            disabled={!activeClass}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 min-h-[40px] cursor-pointer"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-teal-700" />
+            <span>Xuất theo file mẫu</span>
           </button>
           <button
             type="button"
@@ -1279,6 +1293,16 @@ export function ResultsView({
             </div>
           </form>
         </div>
+      )}
+
+      {/* Template Excel Export Modal */}
+      {showTemplateModal && activeClass && (
+        <TemplateExportModal
+          ownerId={ownerId}
+          activeClass={activeClass}
+          results={results}
+          onClose={() => setShowTemplateModal(false)}
+        />
       )}
     </div>
   );
