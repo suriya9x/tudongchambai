@@ -22,11 +22,11 @@ const PRESET_CONFIG: Record<
     desc: '1080px · Đen trắng · Chỉ dùng cho phiếu tô in sạch (không nên dùng cho giấy viết tay thấm mực)',
   },
   balanced: {
-    maxDim: 1280,
-    quality: 0.8,
+    maxDim: 1200,
+    quality: 0.76,
     grayscale: false,
     label: 'Cân bằng (Khuyên dùng)',
-    desc: '1280px · Giữ màu mực xanh · Tách rõ chữ viết mặt trước với nét thấm mực mặt sau',
+    desc: '1200px · Giữ màu mực xanh · Nén nhanh, gửi AI chỉ vài giây',
   },
   high: {
     maxDim: 1600,
@@ -92,14 +92,11 @@ export async function compressExamImage(
   ctx.fillRect(0, 0, width, height);
 
   if (cfg.grayscale) {
-    // Mild grayscale contrast without blowing out light pencil or ink marks
     ctx.filter = 'grayscale(1) contrast(1.08)';
-  } else {
-    ctx.filter = 'contrast(1.04)';
   }
 
   ctx.drawImage(img, 0, 0, width, height);
-  ctx.filter = 'none';
+  if (cfg.grayscale) ctx.filter = 'none';
 
   const mimeType = 'image/jpeg';
   const dataUrl = canvas.toDataURL(mimeType, cfg.quality);

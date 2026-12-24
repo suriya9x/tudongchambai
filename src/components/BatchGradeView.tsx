@@ -35,7 +35,7 @@ import { makeSafeId } from '../lib/firebase';
 
 const MAX_MULTI_PAGE_BASE64_BYTES = 2_600_000;
 const MAX_SINGLE_PAGES = 8;
-const RATE_LIMIT_DELAYS_MS = [5000, 10000, 18000];
+const RATE_LIMIT_DELAYS_MS = [3000, 6000];
 
 type PreferredAiModel =
   | 'auto'
@@ -55,20 +55,20 @@ interface ProviderOption {
 const DEFAULT_AI_PROVIDERS: ProviderOption[] = [
   {
     id: 'auto',
-    label: 'Tự động (khuyên dùng)',
-    desc: 'Tự ưu tiên Gemini Helium, chuyển Flash Lite / DeepSeek / dự phòng khi chạm hạn mức',
-    available: true,
-  },
-  {
-    id: 'gemini-helium',
-    label: 'Gemini Helium',
-    desc: 'Đọc chữ viết tay & giấy thi thấm mực chính xác nhất',
+    label: 'Tự động (khuyên dùng · nhanh nhất)',
+    desc: 'Ưu tiên Gemini 3.5 Flash Lite (3–6 giây), tự chuyển Helium / DeepSeek / dự phòng khi cần',
     available: true,
   },
   {
     id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite',
-    desc: 'Nhanh, có hạn mức miễn phí riêng với Helium',
+    label: 'Gemini 3.5 Flash Lite (nhanh nhất)',
+    desc: 'Tốc độ cao (3–6 giây cho 2 ảnh), đọc tốt chữ viết tay & trắc nghiệm',
+    available: true,
+  },
+  {
+    id: 'gemini-helium',
+    label: 'Gemini Helium (chậm hơn)',
+    desc: 'Đọc sâu cho giấy thi quá mờ/thấm mực nặng nhưng có thể mất 10–20 giây',
     available: true,
   },
   {
@@ -522,7 +522,7 @@ export function BatchGradeView({
       const combinedRes = await requestGradeSheetWithRetry(
         { ...commonPayload, images: preparedImages },
         {
-          timeoutMs: readyPages.length > 1 ? 30_000 : 40_000,
+          timeoutMs: readyPages.length > 1 ? 24_000 : 28_000,
           onProgress: () =>
             setSingleProgressText(
               readyPages.length > 1
@@ -541,36 +541,39 @@ export function BatchGradeView({
         combinedRes.retryableTimeout &&
         !combinedRes.retryableRateLimit
       ) {
-        // Automatic fallback: read 1 page per HTTP request to bypass strict serverless timeouts
+        // Automatic parallel fallback: read pages concurrently to slash latency
         usedPerPageFallback = true;
-        const pageResults: ParsedAiSheet[] = [];
-        for (let i = 0; i < preparedImages.length; i++) {
-          setSingleProgressText(
-            `Mạng/máy chủ chậm, đang tách đọc trang ${i + 1}/${preparedImages.length}...`
+        setSingleProgressText(`Đang tách đọc song song ${preparedImages.length} trang...`);
+        const pageResponses = await Promise.all(
+          preparedImages.map((img, i) =>
+            requestGradeSheetWithRetry(
+              {
+                ...commonPayload,
+                images: [img],
+                pageIndex: i,
+                pageTotal: preparedImages.length,
+              },
+              {
+                timeoutMs: 24_000,
+                onRetryWait: (sec, att) =>
+                  setSingleProgressText(
+                    `Trang ${i + 1}: chạm giới hạn tốc độ, thử lại lần ${att} sau ${sec}s...`
+                  ),
+              }
+            )
+          )
+        );
+        const failedIdx = pageResponses.findIndex((r) => !r.ok || !r.data);
+        if (failedIdx >= 0) {
+          throw new Error(
+            pageResponses[failedIdx].error ||
+              `Không đọc được trang ${failedIdx + 1}/${preparedImages.length}.`
           );
-          const pageRes = await requestGradeSheetWithRetry(
-            {
-              ...commonPayload,
-              images: [preparedImages[i]],
-              pageIndex: i,
-              pageTotal: preparedImages.length,
-            },
-            {
-              timeoutMs: 40_000,
-              onRetryWait: (sec, att) =>
-                setSingleProgressText(
-                  `Trang ${i + 1}: chạm giới hạn tốc độ, thử lại lần ${att} sau ${sec}s...`
-                ),
-            }
-          );
-          if (!pageRes.ok || !pageRes.data) {
-            throw new Error(
-              pageRes.error || `Không đọc được trang ${i + 1}/${preparedImages.length}.`
-            );
-          }
-          pageResults.push(pageRes.data);
         }
-        aiData = mergeParsedAiSheets(pageResults, activeExam.examCodes);
+        aiData = mergeParsedAiSheets(
+          pageResponses.map((r) => r.data!),
+          activeExam.examCodes
+        );
       } else {
         throw new Error(combinedRes.error || 'Không thể chấm bài học sinh này.');
       }

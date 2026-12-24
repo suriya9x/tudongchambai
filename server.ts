@@ -59,20 +59,20 @@ function getProvidersList() {
   return [
     {
       id: 'auto',
-      label: 'Tự động (khuyên dùng)',
-      desc: 'Tự ưu tiên Gemini Helium, chuyển Flash Lite / DeepSeek / dự phòng khi chạm hạn mức',
+      label: 'Tự động (khuyên dùng · nhanh nhất)',
+      desc: 'Ưu tiên Gemini 3.5 Flash Lite (3–6 giây), tự chuyển Helium / DeepSeek / dự phòng khi cần',
       available: hasGemini || hasDeepSeek || hasGroq || hasOpenRouter,
     },
     {
-      id: 'gemini-helium',
-      label: 'Gemini Helium',
-      desc: 'Đọc chữ viết tay & giấy thi thấm mực chính xác nhất',
+      id: 'gemini-3.5-flash-lite',
+      label: 'Gemini 3.5 Flash Lite (nhanh nhất)',
+      desc: 'Tốc độ cao (3–6 giây cho 2 ảnh), đọc tốt chữ viết tay & trắc nghiệm',
       available: hasGemini,
     },
     {
-      id: 'gemini-3.5-flash-lite',
-      label: 'Gemini 3.5 Flash Lite',
-      desc: 'Nhanh, có hạn mức miễn phí riêng với Helium',
+      id: 'gemini-helium',
+      label: 'Gemini Helium (chậm hơn)',
+      desc: 'Đọc sâu cho giấy thi quá mờ/thấm mực nặng nhưng có thể mất 10–20 giây',
       available: hasGemini,
     },
     {
@@ -386,7 +386,7 @@ async function callOpenAiCompatibleVision(params: {
   content.push({ type: 'text', text: params.prompt });
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 24_000);
+  const timeout = setTimeout(() => controller.abort(), 12_000);
   let resp: Response;
   try {
     resp = await fetch(params.url, {
@@ -407,7 +407,7 @@ async function callOpenAiCompatibleVision(params: {
           { role: 'user', content },
         ],
         temperature: 0,
-        max_tokens: 2048,
+        max_tokens: 1024,
         response_format: { type: 'json_object' },
       }),
       signal: controller.signal,
@@ -444,6 +444,21 @@ async function callOpenAiCompatibleVision(params: {
   };
 }
 
+const providerCooldownUntil = new Map<string, number>();
+
+function recordProviderFailure(id: string, err: unknown) {
+  const raw = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: number })?.status;
+  const isDaily = /per\s*day|daily|PerDay/i.test(raw);
+  if (status === 401 || status === 403 || status === 404 || isDaily) {
+    // Skip dead/invalid/daily-exhausted providers for 10 minutes
+    providerCooldownUntil.set(id, Date.now() + 10 * 60_000);
+  } else {
+    // Transient timeout/429/error: cool down briefly (45s) so next request jumps to healthy model
+    providerCooldownUntil.set(id, Date.now() + 45_000);
+  }
+}
+
 async function runWithProviderFallback(params: {
   images: Array<{ data: string; mimeType: string }>;
   prompt: string;
@@ -468,7 +483,10 @@ async function runWithProviderFallback(params: {
   const preferred = params.preferredModel || 'auto';
   let lastError: unknown;
 
-  const tryGeminiModel = async (model: 'gemini-helium' | 'gemini-3.5-flash-lite') => {
+  const tryGeminiModel = async (
+    model: 'gemini-helium' | 'gemini-3.5-flash-lite',
+    timeoutMs: number
+  ) => {
     const timeoutErr = new Error('DEADLINE_EXCEEDED: provider timed out');
     return await Promise.race([
       (async () => {
@@ -509,7 +527,7 @@ async function runWithProviderFallback(params: {
         const parsed = sanitizeParsedResult(JSON.parse(cleaned) as Record<string, unknown>);
         return { data: parsed, usage, provider: model };
       })(),
-      new Promise<never>((_, reject) => setTimeout(() => reject(timeoutErr), 20_000)),
+      new Promise<never>((_, reject) => setTimeout(() => reject(timeoutErr), timeoutMs)),
     ]);
   };
 
@@ -550,7 +568,7 @@ async function runWithProviderFallback(params: {
     return { ...orRes, provider: 'openrouter' };
   };
 
-  // Build ordered attempt list honoring user's selected preferredModel first
+  // Fastest reliable model first in auto mode (flash-lite reads 2 photos in 2.5–6s)
   const attempts: Array<{ id: string; run: () => Promise<{ data: Record<string, unknown>; usage: { inputTokens?: number; outputTokens?: number }; provider: string }> }> = [];
   const hasGemini = Boolean(process.env.GEMINI_API_KEY);
   const hasDeepSeek = Boolean(process.env.DEEPSEEK_API_KEY);
@@ -560,7 +578,8 @@ async function runWithProviderFallback(params: {
   const pushIf = (id: string) => {
     if (attempts.some((a) => a.id === id)) return;
     if ((id === 'gemini-helium' || id === 'gemini-3.5-flash-lite') && hasGemini) {
-      attempts.push({ id, run: () => tryGeminiModel(id) });
+      const timeoutMs = preferred === id ? 18_000 : 14_000;
+      attempts.push({ id, run: () => tryGeminiModel(id, timeoutMs) });
     } else if (id === 'deepseek' && hasDeepSeek) {
       attempts.push({ id, run: tryDeepSeek });
     } else if (id === 'groq' && hasGroq) {
@@ -571,17 +590,26 @@ async function runWithProviderFallback(params: {
   };
 
   if (preferred !== 'auto') pushIf(preferred);
-  pushIf('gemini-helium');
   pushIf('gemini-3.5-flash-lite');
+  pushIf('gemini-helium');
   pushIf('deepseek');
   pushIf('groq');
   pushIf('openrouter');
 
-  for (const attempt of attempts) {
+  const now = Date.now();
+  const healthyAttempts = attempts.filter(
+    (a) => a.id === preferred || (providerCooldownUntil.get(a.id) || 0) <= now
+  );
+  const runOrder = healthyAttempts.length > 0 ? healthyAttempts : attempts;
+
+  for (const attempt of runOrder) {
     try {
-      return await attempt.run();
+      const result = await attempt.run();
+      providerCooldownUntil.delete(attempt.id);
+      return result;
     } catch (err) {
       lastError = err;
+      recordProviderFailure(attempt.id, err);
       console.warn(`[grade-sheet] ${attempt.id} failed:`, err instanceof Error ? err.message : err);
       const msg = String(err);
       if (
@@ -594,7 +622,6 @@ async function runWithProviderFallback(params: {
       ) {
         continue;
       }
-      // If user explicitly asked for a specific Gemini model and it hit a hard error, stop
       if (preferred === attempt.id) break;
     }
   }

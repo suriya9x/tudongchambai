@@ -24,20 +24,20 @@ export default function handler(req: VercelReq, res: VercelRes) {
     providers: [
       {
         id: 'auto',
-        label: 'Tự động (khuyên dùng)',
-        desc: 'Tự ưu tiên Gemini Helium, chuyển Flash Lite / DeepSeek / dự phòng khi chạm hạn mức',
+        label: 'Tự động (khuyên dùng · nhanh nhất)',
+        desc: 'Ưu tiên Gemini 3.5 Flash Lite (3–6 giây), tự chuyển Helium / DeepSeek / dự phòng khi cần',
         available: hasGemini || hasDeepSeek || hasGroq || hasOpenRouter,
       },
       {
-        id: 'gemini-helium',
-        label: 'Gemini Helium',
-        desc: 'Đọc chữ viết tay & giấy thi thấm mực chính xác nhất',
+        id: 'gemini-3.5-flash-lite',
+        label: 'Gemini 3.5 Flash Lite (nhanh nhất)',
+        desc: 'Tốc độ cao (3–6 giây cho 2 ảnh), đọc tốt chữ viết tay & trắc nghiệm',
         available: hasGemini,
       },
       {
-        id: 'gemini-3.5-flash-lite',
-        label: 'Gemini 3.5 Flash Lite',
-        desc: 'Nhanh, có hạn mức miễn phí riêng với Helium',
+        id: 'gemini-helium',
+        label: 'Gemini Helium (chậm hơn)',
+        desc: 'Đọc sâu cho giấy thi quá mờ/thấm mực nặng nhưng có thể mất 10–20 giây',
         available: hasGemini,
       },
       {
